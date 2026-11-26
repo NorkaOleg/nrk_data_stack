@@ -811,25 +811,32 @@ async def qlik_get_data_model() -> dict:
     ключевые поля (для построения схемы звезда/снежинка/link)."""
     app = await get_app()
     r = await app.call("GetTablesAndKeys", handle=app._app_handle,
-                       qWindowSize={"qcx": 10000, "qcy": 100},
+                       qWindowSize={"qcx": 10000, "qcy": 10000},
                        qNullSize={"qcx": 0, "qcy": 0},
-                       qCellApproximation=0,
-                       qMaxNbrOfFldVals=65536)
+                       qCellHeight=30,
+                       qSyntheticMode=False,
+                       qIncludeSysVars=False)
+    # движок возвращает таблицы под ключом qtr, ключи — под qk
+    tables = r.get("qtr") or r.get("qTables") or []
+    keys = r.get("qk") or []
     out = []
-    for t in r.get("qTables", []):
+    for t in tables:
         out.append({
             "table": t.get("qName"),
             "rows": t.get("qNoOfRows"),
             "fields": [{"name": f.get("qName"),
-                        "is_key": bool(f.get("qIsKey")),
+                        "is_key": f.get("qKeyType", "NOT_KEY") != "NOT_KEY",
+                        "key_type": f.get("qKeyType"),
                         "tags": f.get("qTags", []),
-                        "distinct": f.get("qNoOfDistinctValues"),
-                        "is_hidden": bool(f.get("qIsHidden"))}
+                        "distinct": f.get("qnTotalDistinctValues")}
                        for f in t.get("qFields", [])],
         })
-    # синтетические ключи вылезут как таблицы с именем "$Syn<n> Table"
-    synthetic = [t["table"] for t in out if str(t["table"]).startswith("$Syn")]
-    return {"tables": out, "synthetic_keys": synthetic,
+    synthetic = [t["table"] for t in out
+                 if any(f.get("qKeyType") == "$Synthetic" for f in [])]  # см. ниже
+    synthetic = [k for k in keys
+                 if any(fld.startswith("$Syn") for fld in k.get("qKeyFields", []))]
+    return {"tables": out, "key_links": keys,
+            "synthetic_keys": synthetic,
             "warnings": (["есть синтетические ключи — модель нужно развязать"]
                          if synthetic else [])}
 
