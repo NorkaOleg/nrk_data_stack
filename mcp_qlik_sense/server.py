@@ -1,10 +1,11 @@
 """
 MCP-сервер Qlik: один файл, три режима (QLIK_MODE):
   - cloud   → Qlik Cloud: REST /api/v1 (Bearer) + Engine по wss
-  - desktop → Qlik Sense Desktop: ws://localhost:4848, только Engine
+  - desktop → Qlik Sense Desktop: ws://localhost:4848/app/, только Engine
+              (путь к .qvf передаётся в OpenDoc, а не в URL)
   - onprem  → Qlik Sense Enterprise on Windows: QRS 4242 (сертификаты) + Engine 4747
 
-Зависимости: pip install "mcp[cli]" httpx websockets
+Зависимости: pip install "mcp[cli]" httpx "websockets<14"
 """
 
 import os, re, json, ssl, asyncio, secrets
@@ -23,13 +24,9 @@ def get_engine_cfg() -> dict:
     mode = os.environ["QLIK_MODE"]
 
     if mode == "desktop":
-        # Engine Desktop слушает 9076 по TLS с самоподписанным сертификатом
-        ctx = ssl.create_default_context()
-        ctx.check_hostname = False
-        ctx.verify_mode = ssl.CERT_NONE
-        return {"url": f"wss://localhost:9076/app/{os.environ.get('QLIK_APP_PATH', '')}",
-                "ssl_ctx": ctx}
-
+        # путь к .qvf передаём в OpenDoc, а не в URL:
+        # обратные слэши и пробелы ломают HTTP-строку запроса
+        return {"url": "ws://localhost:4848/app/"}
 
     if mode == "cloud":
         return {
@@ -407,19 +404,17 @@ async def qlik_list_apps(stream: str = "", name: str = "", limit: int = 50) -> d
                  for a in apps]
         return {"apps": items[:limit], "total": len(items)}
 
-    # desktop: список локальных .qvf из Engine.
-    # GetDocList возвращает хендл списка, сам список читаем через GetLayout.
-    ctx = ssl.create_default_context()
-    ctx.check_hostname = False
-    ctx.verify_mode = ssl.CERT_NONE
-    eng = QixEngine("wss://localhost:9076", ssl_ctx=ctx)
-    await eng.connect()
-    lst = await eng.call("GetDocList")
-    lst_h = lst["qReturn"]["qHandle"]
-    layout = await eng.call("GetLayout", handle=lst_h)
-    docs = layout.get("qDocList", [])
-    return {"apps": [{"id": d["qDocId"], "name": d["qDocName"]}
-                     for d in docs][:limit]}
+    # desktop: GetDocList в свежих сборках Desktop отдаёт пустой список —
+    # читаем папку приложений напрямую с диска.
+    # id = полный путь к .qvf, его можно сразу подставлять в QLIK_APP_PATH.
+    docs_dir = Path(os.environ.get(
+        "QLIK_APPS_DIR",
+        str(Path.home() / "Documents" / "Qlik" / "Sense" / "Apps")))
+    items = [{"id": str(p), "name": p.stem}
+             for p in sorted(Path(docs_dir).glob("*.qvf"))]
+    if name:
+        items = [i for i in items if name.lower() in i["name"].lower()]
+    return {"apps": items[:limit], "total": len(items)}
 
 
 @mcp.tool()
@@ -438,10 +433,8 @@ async def qlik_find_loader_apps(stream: str = "") -> dict:
                 return scr[0].get("script", "") if isinstance(scr, list) and scr else ""
             if mode == "onprem":
                 return await get_rest().get(f'/qrs/app/{app["id"]}/script')
-            ctx = ssl.create_default_context()
-            ctx.check_hostname = False
-            ctx.verify_mode = ssl.CERT_NONE
-            eng = QixEngine("wss://localhost:9076", ssl_ctx=ctx)
+            # desktop: открываем каждый .qvf в отдельном подключении
+            eng = QixEngine("ws://localhost:4848/app/")
             await eng.connect()
             await eng.open_app(app["id"])
             return (await eng.call("GetScript", handle=eng._app_handle))["qScript"]
@@ -746,7 +739,14 @@ async def qlik_export_app(app_id: str, out_path: str, no_data: bool = False) -> 
         Path(out_path).write_bytes(data)
         return {"saved": out_path, "bytes": len(data)}
 
-    return {"error": "в Desktop приложение и так локальный файл"}
+    # desktop: приложение — локальный файл, выгрузка = копия .qvf
+    import shutil
+    src = os.environ.get("QLIK_APP_PATH", "")
+    if not src or not Path(src).exists():
+        return {"error": "QLIK_APP_PATH не задан или файл не найден"}
+    Path(out_path).parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(src, out_path)
+    return {"saved": out_path, "bytes": Path(out_path).stat().st_size}
 
 
 @mcp.tool()
@@ -811,9 +811,10 @@ async def qlik_get_data_model() -> dict:
     ключевые поля (для построения схемы звезда/снежинка/link)."""
     app = await get_app()
     r = await app.call("GetTablesAndKeys", handle=app._app_handle,
-                       qWindowSize={"qcx": 0, "qcy": 0},
-                       qNullSize=0, qCellApproximation=0,
-                       qMaxNbrOfFldVals=0)
+                       qWindowSize={"qcx": 10000, "qcy": 100},
+                       qNullSize={"qcx": 0, "qcy": 0},
+                       qCellApproximation=0,
+                       qMaxNbrOfFldVals=65536)
     out = []
     for t in r.get("qTables", []):
         out.append({
