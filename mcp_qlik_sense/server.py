@@ -1,0 +1,862 @@
+"""
+MCP-сервер Qlik: один файл, три режима (QLIK_MODE):
+  - cloud   → Qlik Cloud: REST /api/v1 (Bearer) + Engine по wss
+  - desktop → Qlik Sense Desktop: ws://localhost:4848, только Engine
+  - onprem  → Qlik Sense Enterprise on Windows: QRS 4242 (сертификаты) + Engine 4747
+
+Зависимости: pip install "mcp[cli]" httpx websockets
+"""
+
+import os, re, json, ssl, asyncio, secrets
+from pathlib import Path
+
+import httpx
+import websockets
+from mcp.server.mcpserver import MCPServer
+
+# ══════════════════════════════════════════════════════════════════════════
+# БЛОК 1. Конфигурация: выбор режима
+# ══════════════════════════════════════════════════════════════════════════
+
+def get_engine_cfg() -> dict:
+    """URL и аутентификация для QIX Engine в зависимости от режима."""
+    mode = os.environ["QLIK_MODE"]
+
+    if mode == "desktop":
+        # Engine Desktop слушает 9076 по TLS с самоподписанным сертификатом
+        ctx = ssl.create_default_context()
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
+        return {"url": f"wss://localhost:9076/app/{os.environ.get('QLIK_APP_PATH', '')}",
+                "ssl_ctx": ctx}
+
+
+    if mode == "cloud":
+        return {
+            "url": f'{os.environ["QLIK_TENANT"].rstrip("/")}/app/{os.environ.get("QLIK_APP_ID", "")}',
+            "headers": {"Authorization": f'Bearer {os.environ["QLIK_API_KEY"]}'},
+        }
+
+    if mode == "onprem":
+        cert_dir = Path(os.environ["QLIK_CERT_DIR"])
+        ctx = ssl.create_default_context()
+        ctx.load_cert_chain(cert_dir / "client.pem", cert_dir / "client_key.pem")
+        ctx.load_verify_locations(cert_dir / "root.pem")
+        return {
+            "url": f'wss://{os.environ["QLIK_HOST"]}:4747/app/{os.environ.get("QLIK_APP_ID", "")}',
+            "ssl_ctx": ctx,
+            # сертификат аутентифицирует машину, личность задаём заголовком
+            "headers": {"X-Qlik-User": os.environ.get(
+                "QLIK_USER", "UserDirectory=INTERNAL;UserId=sa_engine")},
+        }
+
+    raise ValueError(f"Неизвестный QLIK_MODE: {mode!r}")
+
+
+# ══════════════════════════════════════════════════════════════════════════
+# БЛОК 2. Клиент QIX Engine (общий для всех трёх режимов)
+# ══════════════════════════════════════════════════════════════════════════
+
+class QixEngine:
+    """Минимальный JSON-RPC клиент QIX Engine API поверх WebSocket."""
+
+    def __init__(self, url: str, headers: dict | None = None,
+                 ssl_ctx: ssl.SSLContext | None = None):
+        self.url, self.headers, self.ssl_ctx = url, headers or {}, ssl_ctx
+        self._ws = None
+        self._id = 0
+        self._app_handle = None
+
+    async def connect(self):
+        extra = {"extra_headers": self.headers}
+        if self.ssl_ctx:
+            extra["ssl"] = self.ssl_ctx
+        self._ws = await websockets.connect(self.url, **extra)
+
+    async def call(self, method: str, handle: int = -1, **params):
+        self._id += 1
+        await self._ws.send(json.dumps({
+            "jsonrpc": "2.0", "id": self._id, "method": method,
+            "handle": handle, "params": params,
+        }))
+        while True:
+            msg = json.loads(await self._ws.recv())
+            if msg.get("id") == self._id:
+                if "error" in msg:
+                    raise RuntimeError(f"QIX: {msg['error']}")
+                return msg["result"]
+
+    async def open_app(self, app_ref: str):
+        """app_ref: GUID (cloud/onprem) или путь к .qvf (desktop)."""
+        r = await self.call("OpenDoc", qDocName=app_ref)
+        self._app_handle = r["qReturn"]["qHandle"]
+        return self._app_handle
+
+    async def query_data(self, dims: list[str], meas: list[str], limit: int = 100):
+        h = self._app_handle
+        props = {
+            "qInfo": {"qId": "", "qType": "HyperCube"},
+            "qHyperCubeDef": {
+                "qInitialDataFetch": [{"qTop": 0, "qLeft": 0,
+                                       "qWidth": len(dims) + len(meas),
+                                       "qHeight": limit}],
+                "qDimensions": [{"qDef": {"qFieldDefs": [d]}} for d in dims],
+                "qMeasures": [{"qDef": {"qDef": m}} for m in meas],
+            },
+        }
+        obj = await self.call("CreateSessionObject", handle=h, qProp=props)
+        obj_h = obj["qReturn"]["qHandle"]
+        layout = await self.call("GetLayout", handle=obj_h)
+        cube = layout["qHyperCube"]
+        return {
+            "columns": [d["qFallbackTitle"] for d in cube["qDimensionInfo"]] +
+                       [m["qFallbackTitle"] for m in cube["qMeasureInfo"]],
+            "rows": [row["qText"] for row in cube["qDataPages"][0]["qMatrix"]],
+        }
+
+
+# ══════════════════════════════════════════════════════════════════════════
+# БЛОК 3. REST-клиенты: Cloud (/api/v1) и QSEoW (QRS 4242)
+# ══════════════════════════════════════════════════════════════════════════
+
+class CloudRest:
+    """Qlik Cloud: Bearer + курсорная пагинация через links.next.href."""
+
+    def __init__(self):
+        self.base = os.environ["QLIK_TENANT"].rstrip("/")
+        self.headers = {"Authorization": f'Bearer {os.environ["QLIK_API_KEY"]}'}
+
+    async def get(self, path: str, params: dict | None = None) -> list | dict:
+        out, url, params = [], f"{self.base}{path}", dict(params or {})
+        async with httpx.AsyncClient(timeout=60) as c:
+            while url:
+                r = await c.get(url, headers=self.headers, params=params)
+                r.raise_for_status()
+                data = r.json()
+                out.extend(data["data"] if isinstance(data, dict) and "data" in data
+                           else data)
+                url = (data.get("links", {}).get("next") or {}).get("href")
+                params = None  # параметры уже вшиты в next.href
+        return out
+
+    async def get_one(self, path: str, params: dict | None = None) -> dict:
+        async with httpx.AsyncClient(timeout=60) as c:
+            r = await c.get(f"{self.base}{path}", headers=self.headers, params=params)
+            r.raise_for_status()
+            return r.json()
+
+    async def post(self, path: str, body: dict, params: dict | None = None) -> dict:
+        async with httpx.AsyncClient(timeout=120) as c:
+            r = await c.post(f"{self.base}{path}", headers=self.headers,
+                             json=body, params=params)
+            r.raise_for_status()
+            return r.json() if r.content else {}
+
+    async def post_file(self, path: str, filepath: str, field: str = "file") -> dict:
+        async with httpx.AsyncClient(timeout=300) as c:
+            with open(filepath, "rb") as f:
+                r = await c.post(f"{self.base}{path}", headers=self.headers,
+                                 files={field: f})
+            r.raise_for_status()
+            return r.json() if r.content else {}
+
+    async def put(self, path: str, body: dict) -> dict:
+        async with httpx.AsyncClient(timeout=60) as c:
+            r = await c.put(f"{self.base}{path}", headers=self.headers, json=body)
+            r.raise_for_status()
+            return r.json() if r.content else {}
+
+    async def get_bytes(self, path: str) -> bytes:
+        async with httpx.AsyncClient(timeout=600) as c:
+            r = await c.get(f"{self.base}{path}", headers=self.headers)
+            r.raise_for_status()
+            return r.content
+
+
+class QrsRest:
+    """QSEoW: QRS на порту 4242, сертификаты + Xrfkey.
+    При работе через виртуальный прокси базу и заголовки заменяют снаружи."""
+
+    def __init__(self):
+        cert_dir = Path(os.environ["QLIK_CERT_DIR"])
+        self._ctx = ssl.create_default_context()
+        self._ctx.load_cert_chain(cert_dir / "client.pem", cert_dir / "client_key.pem")
+        self._ctx.load_verify_locations(cert_dir / "root.pem")
+        self.base = f'https://{os.environ["QLIK_HOST"]}:4242'
+        self.user = os.environ.get("QLIK_USER",
+                                   "UserDirectory=INTERNAL;UserId=sa_repository")
+        self._proxy_headers = {}
+
+    async def get(self, path: str, params: dict | None = None) -> list | dict:
+        xrf = secrets.token_hex(8)
+        p = dict(params or {}); p["xrfkey"] = xrf
+        headers = {"X-Qlik-Xrfkey": xrf, "X-Qlik-User": self.user,
+                   "Accept": "application/json"}
+        headers.update(self._proxy_headers)  # заголовки прокси-подключения (если есть)
+        async with httpx.AsyncClient(verify=self._ctx, timeout=60) as c:
+            r = await c.get(f"{self.base}{path}", headers=headers, params=p)
+            r.raise_for_status()
+            return r.json()
+
+    async def post(self, path: str, body: dict, params: dict | None = None) -> dict:
+        xrf = secrets.token_hex(8)
+        p = dict(params or {}); p["xrfkey"] = xrf
+        headers = {"X-Qlik-Xrfkey": xrf, "X-Qlik-User": self.user,
+                   "Accept": "application/json", "Content-Type": "application/json"}
+        headers.update(self._proxy_headers)
+        async with httpx.AsyncClient(verify=self._ctx, timeout=120) as c:
+            r = await c.post(f"{self.base}{path}", headers=headers,
+                             json=body, params=p)
+            r.raise_for_status()
+            return r.json() if r.content else {}
+
+    async def put(self, path: str, body: dict) -> dict:
+        xrf = secrets.token_hex(8)
+        p = {"xrfkey": xrf}
+        headers = {"X-Qlik-Xrfkey": xrf, "X-Qlik-User": self.user,
+                   "Accept": "application/json", "Content-Type": "application/json"}
+        headers.update(self._proxy_headers)
+        async with httpx.AsyncClient(verify=self._ctx, timeout=120) as c:
+            r = await c.put(f"{self.base}{path}", headers=headers, json=body, params=p)
+            r.raise_for_status()
+            return r.json() if r.content else {}
+
+    async def get_bytes(self, path: str) -> bytes:
+        xrf = secrets.token_hex(8)
+        p = {"xrfkey": xrf}
+        headers = {"X-Qlik-Xrfkey": xrf, "X-Qlik-User": self.user}
+        headers.update(self._proxy_headers)
+        async with httpx.AsyncClient(verify=self._ctx, timeout=600) as c:
+            r = await c.get(f"{self.base}{path}", headers=headers, params=p)
+            r.raise_for_status()
+            return r.content
+
+    async def post_file(self, path: str, filepath: str,
+                        params: dict | None = None) -> dict:
+        xrf = secrets.token_hex(8)
+        p = dict(params or {}); p["xrfkey"] = xrf
+        headers = {"X-Qlik-Xrfkey": xrf, "X-Qlik-User": self.user}
+        headers.update(self._proxy_headers)
+        async with httpx.AsyncClient(verify=self._ctx, timeout=600) as c:
+            with open(filepath, "rb") as f:
+                r = await c.post(f"{self.base}{path}", headers=headers,
+                                 files={"file": (os.path.basename(filepath), f)},
+                                 params=p)
+            r.raise_for_status()
+            return r.json() if r.content else {}
+
+
+def get_rest():
+    mode = os.environ["QLIK_MODE"]
+    if mode == "cloud":
+        return CloudRest()
+    if mode == "onprem":
+        return QrsRest()
+    raise ValueError(f"REST-слой недоступен в режиме {mode!r} "
+                     f"(Desktop работает только с файлами)")
+
+
+def _qrs_proxy_rest(vproxy: str, user_dir: str, user_id: str) -> QrsRest:
+    """QRS через виртуальный прокси: под личностью пользователя, а не sa_repository.
+    В QMC на виртуальном прокси должна быть настроена header-аутентификация."""
+    r = QrsRest.__new__(QrsRest)
+    r._ctx = None  # 443 с доверенным сертификатом сервера
+    r.base = f'https://{os.environ["QLIK_HOST"]}/{vproxy}'
+    header_name = os.environ.get("QLIK_AUTH_HEADER", "X-Custom-User")
+    r.user = None
+    r._proxy_headers = {header_name: f'{user_dir}\\{user_id}',
+                        "X-Qlik-User": f"UserDirectory={user_dir};UserId={user_id}"}
+    return r
+
+
+# ══════════════════════════════════════════════════════════════════════════
+# БЛОК 4. Классификация приложений-загрузчиков
+# ══════════════════════════════════════════════════════════════════════════
+
+# Регэкспы собраны конкатенацией строк — так надёжнее при копировании.
+STORE_QVD = re.compile(
+    "(?im)^\\s*STORE\\s+.+?\\bINTO\\s+" +
+    "\\[?(?:lib://)?[^\\s]*?([\\w\\- ]+\\.qvd)")
+SOURCE_QVD = re.compile(
+    "(?im)\\bFROM\\b\\s+" +
+    "\\[?(?:lib://)?[^\\s]*?([\\w\\- ]+\\.qvd)")
+LIB_CONNECT = re.compile("(?im)^\\s*LIB\\s+CONNECT\\s+TO\\s+'([^']+)'")
+BINARY_REF = re.compile(
+    "(?im)^\\s*BINARY\\s+(?:FROM\\s+)?" +
+    "\\[?(\\S+?\\.qvf)")
+RESIDENT = re.compile("(?im)\\bRESIDENT\\b")
+
+
+def _classify(script: str) -> dict:
+    stored    = [m.strip().strip("[]") for m in STORE_QVD.findall(script)]
+    sourced   = [m.strip().strip("[]") for m in SOURCE_QVD.findall(script)]
+    conns     = LIB_CONNECT.findall(script)
+    bin_refs  = BINARY_REF.findall(script)
+    residents = len(RESIDENT.findall(script))
+
+    if stored and (conns or not sourced):
+        kind = "extractor"      # тянет из источников и складывает в QVD
+    elif stored and sourced:
+        kind = "transformer"    # читает QVD, пишет QVD — средний слой
+    elif bin_refs or residents:
+        kind = "model"          # собирает модель из QVD/бинарника
+    else:
+        kind = "presentation"   # не пишет QVD
+    return {"kind": kind, "connects": conns, "writes_qvd": stored,
+            "reads_qvd": sorted(set(sourced)), "binary_refs": bin_refs,
+            "resident_loads": residents}
+
+
+# ══════════════════════════════════════════════════════════════════════════
+# БЛОК 5. MCP-сервер и общее Engine-подключение
+# ══════════════════════════════════════════════════════════════════════════
+
+mcp = MCPServer("qlik-universal")
+_app: QixEngine | None = None
+
+
+async def get_app() -> QixEngine:
+    """Одно переиспользуемое подключение к приложению."""
+    global _app
+    if _app is None:
+        cfg = get_engine_cfg()
+        eng = QixEngine(cfg["url"], cfg.get("headers"), cfg.get("ssl_ctx"))
+        await eng.connect()
+        ref = os.environ.get("QLIK_APP_ID") or os.environ.get("QLIK_APP_PATH")
+        await eng.open_app(ref)
+        _app = eng
+    return _app
+
+
+# ══════════════════════════════════════════════════════════════════════════
+# БЛОК 6. Тулзы: данные
+# ══════════════════════════════════════════════════════════════════════════
+
+@mcp.tool()
+async def qlik_query(dims: list[str], meas: list[str], limit: int = 100) -> dict:
+    """Достать данные из активного приложения Qlik: измерения + меры."""
+    app = await get_app()
+    return await app.query_data(dims, meas, limit)
+
+
+@mcp.tool()
+async def qlik_field_stats(field: str) -> dict:
+    """Кардинальность и описание поля текущего приложения."""
+    app = await get_app()
+    r = await app.call("GetFieldDescription", qFieldName=field)
+    return {"cardinal": r["qFieldDescription"]["qCardinal"]}
+
+
+# ══════════════════════════════════════════════════════════════════════════
+# БЛОК 7. Тулзы группы 1: навигация
+# ══════════════════════════════════════════════════════════════════════════
+
+@mcp.tool()
+async def qlik_list_streams(as_user_dir: str = "", as_user_id: str = "") -> dict:
+    """Стримы/пространства, доступные в системе. Если указан пользователь —
+    вернёт только те, что видны ему (on-prem: через виртуальный прокси)."""
+    mode = os.environ["QLIK_MODE"]
+    if mode == "cloud":
+        spaces = await get_rest().get("/api/v1/spaces", params={"limit": 100})
+        return {"spaces": [{"id": s["id"], "name": s.get("name"),
+                            "type": s.get("type")} for s in spaces]}
+    if mode == "onprem":
+        rest = _qrs_proxy_rest("hdr", as_user_dir, as_user_id) \
+               if as_user_dir and as_user_id else get_rest()
+        streams = await rest.get("/qrs/stream/full")
+        return {"streams": [{"id": s["id"], "name": s["name"],
+                             "owner": (s.get("owner") or {}).get("name")}
+                            for s in streams]}
+    return {"error": "в Desktop стримов нет — приложения лежат как .qvf"}
+
+
+@mcp.tool()
+async def qlik_list_apps(stream: str = "", name: str = "", limit: int = 50) -> dict:
+    """Приложения: id, имя, стрим/пространство, время последней перезагрузки, владелец.
+    stream — имя стрима/пространства, name — подстрока имени приложения."""
+    mode = os.environ["QLIK_MODE"]
+
+    if mode == "cloud":
+        apps = await get_rest().get("/api/v1/apps", params={"limit": 100})
+        space_map = {}
+        if stream:
+            space_map = {s["name"]: s["id"] for s in
+                         await get_rest().get("/api/v1/spaces",
+                                              params={"limit": 100})}
+        items = [{"id": a["id"], "name": a["attributes"]["name"],
+                  "space": a["attributes"].get("spaceId") or "(personal)",
+                  "last_reload": a["attributes"].get("lastReloadTime"),
+                  "owner": (a.get("owner") or {}).get("name")}
+                 for a in apps
+                 if (not name or name.lower() in a["attributes"]["name"].lower())
+                 and (not stream
+                      or a["attributes"].get("spaceId") == space_map.get(stream))]
+        return {"apps": items[:limit], "total": len(items)}
+
+    if mode == "onprem":
+        parts = []
+        if name:   parts.append(f"name like '{name}*'")
+        if stream: parts.append(f"stream.name eq '{stream}'")
+        q = "?filter=" + "%20and%20".join(parts) if parts else ""
+        apps = await get_rest().get(f"/qrs/app/full{q}")
+        items = [{"id": a["id"], "name": a["name"],
+                  "stream": (a.get("stream") or {}).get("name"),
+                  "last_reload": a.get("lastReloadTime"),
+                  "owner": (a.get("owner") or {}).get("name"),
+                  "published": bool(a.get("published"))}
+                 for a in apps]
+        return {"apps": items[:limit], "total": len(items)}
+
+    # desktop: список локальных .qvf из Engine.
+    # GetDocList возвращает хендл списка, сам список читаем через GetLayout.
+    ctx = ssl.create_default_context()
+    ctx.check_hostname = False
+    ctx.verify_mode = ssl.CERT_NONE
+    eng = QixEngine("wss://localhost:9076", ssl_ctx=ctx)
+    await eng.connect()
+    lst = await eng.call("GetDocList")
+    lst_h = lst["qReturn"]["qHandle"]
+    layout = await eng.call("GetLayout", handle=lst_h)
+    docs = layout.get("qDocList", [])
+    return {"apps": [{"id": d["qDocId"], "name": d["qDocName"]}
+                     for d in docs][:limit]}
+
+
+@mcp.tool()
+async def qlik_find_loader_apps(stream: str = "") -> dict:
+    """Сканирует скрипты приложений и строит граф ETL: кто пишет QVD,
+    кто читает, чьи таблицы от кого зависят. Оценивает роль каждого приложения:
+    extractor / transformer / model / presentation."""
+    apps = (await qlik_list_apps(stream=stream, limit=200))["apps"]
+    mode = os.environ["QLIK_MODE"]
+    results = []
+
+    async def fetch_script(app: dict) -> str:
+        try:
+            if mode == "cloud":
+                scr = await get_rest().get_one(f'/api/v1/apps/{app["id"]}/scripts')
+                return scr[0].get("script", "") if isinstance(scr, list) and scr else ""
+            if mode == "onprem":
+                return await get_rest().get(f'/qrs/app/{app["id"]}/script')
+            ctx = ssl.create_default_context()
+            ctx.check_hostname = False
+            ctx.verify_mode = ssl.CERT_NONE
+            eng = QixEngine("wss://localhost:9076", ssl_ctx=ctx)
+            await eng.connect()
+            await eng.open_app(app["id"])
+            return (await eng.call("GetScript", handle=eng._app_handle))["qScript"]
+        except Exception as e:
+            return f"__ERROR__ {e}"
+
+    scripts = await asyncio.gather(*[fetch_script(a) for a in apps])
+    for app, script in zip(apps, scripts):
+        if script.startswith("__ERROR__"):
+            results.append({"app": app["name"], "id": app["id"], "error": script})
+            continue
+        info = _classify(script)
+        results.append({"app": app["name"], "id": app["id"], **info,
+                        "script_bytes": len(script)})
+
+    # граф зависимостей: "AppB читает QVD X, который пишет AppA"
+    producers = {}
+    for r in results:
+        for qvd in r.get("writes_qvd", []):
+            producers.setdefault(qvd.lower(), []).append(r["app"])
+    edges = []
+    for r in results:
+        for qvd in r.get("reads_qvd", []):
+            for src in producers.get(qvd.lower(), []):
+                if src != r["app"]:
+                    edges.append({"from": src, "to": r["app"], "via_qvd": qvd})
+    return {"apps": results, "dependency_edges": edges}
+
+
+@mcp.tool()
+async def qlik_get_app_access(user_dir: str, user_id: str) -> dict:
+    """Эффективные права пользователя: какие стримы и приложения ему видны.
+    On-prem: два среза QRS — под sa_repository (всё) и под пользователем
+    (через виртуальный прокси) — и разница между ними."""
+    mode = os.environ["QLIK_MODE"]
+    if mode == "cloud":
+        # В Cloud права уже вшиты в токен: этот список и есть доступное
+        apps = await get_rest().get("/api/v1/apps", params={"limit": 100})
+        return {"apps_visible_to_token":
+                [{"id": a["id"], "name": a["attributes"]["name"],
+                  "space": a["attributes"].get("spaceId")} for a in apps]}
+    if mode == "onprem":
+        everything = await get_rest().get(
+            "/qrs/app/full?filter=published%20eq%20true")
+        theirs = await _qrs_proxy_rest("hdr", user_dir, user_id) \
+                      .get("/qrs/app/full?filter=published%20eq%20true")
+        vis_ids = {a["id"] for a in theirs}
+        hidden = [{"name": a["name"], "stream": (a.get("stream") or {}).get("name")}
+                  for a in everything if a["id"] not in vis_ids]
+        return {"visible": [{"id": a["id"], "name": a["name"],
+                             "stream": (a.get("stream") or {}).get("name")}
+                            for a in theirs],
+                "hidden": hidden,
+                "note": "hidden — есть в системе, но не видно пользователю"}
+    return {"error": "в Desktop проверка доступа не нужна — файлы локальные"}
+
+
+# ══════════════════════════════════════════════════════════════════════════
+# БЛОК 8. Тулзы группы 2: QMC — задачи, расписания, история, экспорт/импорт
+# ══════════════════════════════════════════════════════════════════════════
+
+@mcp.tool()
+async def qlik_list_reload_tasks(app_name: str = "") -> dict:
+    """Список reload-задач: имя, приложение, включена ли, ID таски.
+    app_name — подстрока имени приложения для фильтра."""
+    mode = os.environ["QLIK_MODE"]
+
+    if mode == "cloud":
+        tasks = await get_rest().get("/api/scheduling/tasks")
+        items = []
+        for t in tasks:
+            app = t.get("app", {}) or {}
+            if app_name and app_name.lower() not in (app.get("name") or "").lower():
+                continue
+            sched = t.get("schedule") or {}
+            items.append({"id": t.get("id"), "name": t.get("name"),
+                          "app_id": app.get("id"), "app_name": app.get("name"),
+                          "enabled": t.get("enabled", True),
+                          "recurrence": sched.get("recurrence"),
+                          "time_zone": sched.get("timeZone", "UTC"),
+                          "start": sched.get("startDateTime")})
+        return {"tasks": items}
+
+    if mode == "onprem":
+        q = f"?filter=name%20like%20'*{app_name}*'" if app_name else ""
+        tasks = await get_rest().get(f"/qrs/reloadtask/full{q}")
+        return {"tasks": [{"id": t["id"], "name": t["name"],
+                           "app_id": t["app"]["id"], "app_name": t["app"]["name"],
+                           "enabled": t["enabled"]} for t in tasks]}
+
+    return {"error": "в Desktop тасок нет — перезагрузка запускается вручную"}
+
+
+@mcp.tool()
+async def qlik_get_task_schedule(task_id: str) -> dict:
+    """Расписание таски: когда и как часто запускается."""
+    mode = os.environ["QLIK_MODE"]
+
+    if mode == "cloud":
+        t = await get_rest().get_one(f"/api/scheduling/tasks/{task_id}")
+        sched = t.get("schedule") or {}
+        return {"task": t.get("name"), "enabled": t.get("enabled", True),
+                "recurrence": sched.get("recurrence"),
+                "time_zone": sched.get("timeZone", "UTC"),
+                "start": sched.get("startDateTime"),
+                "end": sched.get("endDateTime"),
+                "next_run": sched.get("nextExecutionTime")}
+
+    if mode == "onprem":
+        events = await get_rest().get(
+            f"/qrs/schemaevent/full?filter=reloadTask.id%20eq%20'{task_id}'")
+        return {"events": [{"id": e["id"], "name": e.get("name"),
+                            "enabled": e["enabled"],
+                            "time_zone": e.get("timeZone"),
+                            "start": e.get("startDate"),
+                            "expiration": e.get("expirationDate"),
+                            "filter": e.get("schemaFilterDescription"),
+                            "increment": e.get("incrementDescription")}
+                           for e in events],
+                "note": "filter/increment — формат Qlik, 7 позиций: "
+                        "минуты, часы, префикс дня, день недели, "
+                        "интервал недель, день месяца, месяц"}
+
+    return {"error": "в Desktop тасок нет"}
+
+
+@mcp.tool()
+async def qlik_create_task(app_id: str, name: str,
+                           rrule: str = "RRULE:FREQ=DAILY;BYHOUR=2;BYMINUTE=0;BYSECOND=0",
+                           timezone: str = "Europe/Moscow") -> dict:
+    """Создать reload-задачу с расписанием. rrule — RFC 5545 (RRULE),
+    например 'RRULE:FREQ=DAILY;BYHOUR=2;BYMINUTE=0;BYSECOND=0' — ежедневно в 02:00."""
+    mode = os.environ["QLIK_MODE"]
+
+    if mode == "cloud":
+        body = {"appId": app_id, "name": name,
+                "recurrence": [rrule],
+                "startDateTime": "2026-12-01T00:00:00Z",
+                "timeZone": timezone, "type": "scheduled_reload"}
+        return await get_rest().post("/api/scheduling/tasks", body)
+
+    if mode == "onprem":
+        # таска + расписание одним вызовом
+        body = {
+            "task": {"app": {"id": app_id}, "name": name,
+                     "taskType": 0, "enabled": True,
+                     "taskSessionTimeout": 1440, "maxRetries": 0},
+            "schemaEvents": [{
+                "name": f"{name} trigger", "enabled": True, "eventType": 0,
+                "timeZone": timezone,
+                "startDate": "2026-12-01T00:00:00.000Z",
+                "expirationDate": "9999-01-01T00:00:00.000Z",
+                "schemaFilterDescription": ["* * - * * * * *"],  # все дни
+                "incrementDescription": "0 0 1 0",                # ежедневно
+                "incrementOption": 2,
+            }],
+            "compositeEvents": [],
+        }
+        return await get_rest().post("/qrs/reloadtask/create", body)
+
+    return {"error": "в Desktop тасок нет"}
+
+
+def _rrule_to_qlik_filter(rrule: str) -> str:
+    """Конвертация RRULE в Qlik schemaFilterDescription (7 позиций:
+    минута | час | префикс_дня | день_недели | интервал_недель |
+    день_месяца | месяц). Поддерживает FREQ=DAILY/WEEKLY/MONTHLY
+    с BYHOUR/BYMINUTE/BYDAY/BYMONTHDAY."""
+    parts = dict(p.split("=", 1) for p in rrule.replace("RRULE:", "").split(";")
+                 if "=" in p)
+    minute = parts.get("BYMINUTE", "*")
+    hour   = parts.get("BYHOUR", "*")
+    byday  = parts.get("BYDAY", "*")
+    day_map = {"MO": "1", "TU": "2", "WE": "3", "TH": "4",
+               "FR": "5", "SA": "6", "SU": "0"}
+    dow = ",".join(day_map.get(d.strip(), "*") for d in byday.split(",")) \
+          if byday != "*" else "*"
+    if parts.get("FREQ") == "MONTHLY" and parts.get("BYMONTHDAY"):
+        return f"{minute} {hour} - * * {parts['BYMONTHDAY']} *"
+    return f"{minute} {hour} - {dow} * * *"
+
+
+@mcp.tool()
+async def qlik_update_task_schedule(task_id: str, rrule: str = "",
+                                    timezone: str = "",
+                                    enabled: bool | None = None) -> dict:
+    """Изменить расписание или включённость существующей таски.
+    rrule — новый RFC 5545 RRULE, timezone — IANA-имя ('Europe/Moscow')."""
+    mode = os.environ["QLIK_MODE"]
+
+    if mode == "cloud":
+        t = await get_rest().get_one(f"/api/scheduling/tasks/{task_id}")
+        sched = t.get("schedule") or {}
+        if rrule:    sched["recurrence"] = [rrule]
+        if timezone: sched["timeZone"] = timezone
+        if enabled is not None: t["enabled"] = enabled
+        return await get_rest().put(f"/api/scheduling/tasks/{task_id}", t)
+
+    if mode == "onprem":
+        events = await get_rest().get(
+            f"/qrs/schemaevent/full?filter=reloadTask.id%20eq%20'{task_id}'")
+        if not events:
+            return {"error": "у таски нет schemaevent-триггера"}
+        ev = events[0]
+        if rrule:
+            new_filter = _rrule_to_qlik_filter(rrule)
+            ev["incrementDescription"] = new_filter
+            ev["schemaFilterDescription"] = [new_filter]
+        if timezone:
+            ev["timeZone"] = timezone
+        if enabled is not None:
+            ev["enabled"] = enabled
+        return await get_rest().put(f"/qrs/schemaevent/{ev['id']}", ev)
+
+    return {"error": "в Desktop тасок нет"}
+
+
+@mcp.tool()
+async def qlik_run_task(task_id: str) -> dict:
+    """Запустить reload-таску прямо сейчас (аналог «Start» в QMC)."""
+    mode = os.environ["QLIK_MODE"]
+
+    if mode == "cloud":
+        r = await get_rest().post(f"/api/scheduling/tasks/{task_id}/actions/start",
+                                  {})
+        return {"started": True, "result": r}
+
+    if mode == "onprem":
+        await get_rest().post(f"/qrs/task/{task_id}/start", {})
+        return {"started": True,
+                "note": "результат появится в qlik_get_task_history "
+                        "через пару секунд"}
+
+    return {"error": "в Desktop тасок нет"}
+
+
+@mcp.tool()
+async def qlik_run_reload_now(app_id: str) -> dict:
+    """Запустить перезагрузку приложения без создания таски (только Cloud).
+    Лимит Qlik: до 192 reload'ов в сутки на приложение."""
+    mode = os.environ["QLIK_MODE"]
+    if mode != "cloud":
+        return {"error": "этот способ — только для Cloud; "
+                         "в on-prem используйте qlik_run_task"}
+    r = await get_rest().post("/api/v1/reloads", {"appId": app_id})
+    return {"reload_id": r.get("id"), "status": r.get("status")}
+
+
+@mcp.tool()
+async def qlik_get_task_history(task_id: str, limit: int = 10) -> dict:
+    """История запусков таски: статус, время начала/окончания, длительность."""
+    mode = os.environ["QLIK_MODE"]
+
+    if mode == "cloud":
+        t = await get_rest().get_one(f"/api/scheduling/tasks/{task_id}")
+        app_id = (t.get("app") or {}).get("id")
+        if not app_id:
+            return {"error": "у таски не найдено приложение"}
+        hist = await get_rest().get(f"/api/v1/apps/{app_id}/reloads",
+                                    params={"limit": limit})
+        return {"history": [{"id": r.get("id"), "status": r.get("status"),
+                             "start": r.get("startTime"), "end": r.get("endTime"),
+                             "duration_s": r.get("duration")}
+                            for r in hist]}
+
+    if mode == "onprem":
+        # история лежит в executionresult и привязана к operational-таске
+        task = await get_rest().get(f"/qrs/reloadtask/{task_id}")
+        op_id = (task.get("operational") or {}).get("id")
+        if not op_id:
+            return {"error": "таска ещё ни разу не запускалась"}
+        hist = await get_rest().get(
+            f"/qrs/executionresult/full?filter=Task.Id%20eq%20{op_id}")
+        status_names = {0: "neverstarted", 1: "triggered", 2: "started",
+                        3: "queued", 4: "retrying", 5: "success",
+                        6: "error", 7: "aborted", 8: "skipped"}
+        return {"history": [{"status": status_names.get(h.get("status"),
+                                                      h.get("status")),
+                             "start": h.get("startTime"),
+                             "end": h.get("endTime"),
+                             "duration_s": h.get("duration"),
+                             "log": h.get("logFile")}
+                            for h in hist[:limit]]}
+
+    return {"error": "в Desktop тасок нет"}
+
+
+@mcp.tool()
+async def qlik_export_app(app_id: str, out_path: str, no_data: bool = False) -> dict:
+    """Выгрузить приложение в .qvf файл. no_data=True — без данных (шаблон)."""
+    mode = os.environ["QLIK_MODE"]
+
+    if mode == "cloud":
+        r = await get_rest().get_one(
+            f"/api/v1/apps/{app_id}/export?noData={str(no_data).lower()}")
+        data = await get_rest().get_bytes(r["downloadPath"])
+        Path(out_path).write_bytes(data)
+        return {"saved": out_path, "bytes": len(data)}
+
+    if mode == "onprem":
+        data = await get_rest().get_bytes(f"/qrs/app/{app_id}/appfile")
+        Path(out_path).write_bytes(data)
+        return {"saved": out_path, "bytes": len(data)}
+
+    return {"error": "в Desktop приложение и так локальный файл"}
+
+
+@mcp.tool()
+async def qlik_import_app(filepath: str, name: str) -> dict:
+    """Импортировать .qvf файл как новое приложение."""
+    mode = os.environ["QLIK_MODE"]
+
+    if mode == "cloud":
+        from urllib.parse import quote
+        return await get_rest().post_file(
+            f"/api/v1/apps?name={quote(name)}", filepath, field="dataFile")
+
+    if mode == "onprem":
+        return await get_rest().post_file(
+            f"/qrs/app/upload?filter=name%20eq%20'{name}'", filepath)
+
+    return {"error": "в Desktop используйте QMC/папку приложений"}
+
+
+# ══════════════════════════════════════════════════════════════════════════
+# БЛОК 10. Тулзы группы 3: скрипт загрузки и модель данных
+# ══════════════════════════════════════════════════════════════════════════
+
+@mcp.tool()
+async def qlik_get_script() -> dict:
+    """Полный скрипт загрузки активного приложения (Engine GetScript)."""
+    app = await get_app()
+    r = await app.call("GetScript", handle=app._app_handle)
+    script = r.get("qScript", "")
+    return {"script": script, "lines": script.count("\n") + 1,
+            "classification": _classify(script)}
+
+
+@mcp.tool()
+async def qlik_set_script(script: str, run_reload: bool = False) -> dict:
+    """Заменить скрипт загрузки активного приложения.
+    ВНИМАНИЕ: мутация. Требует подтверждения пользователя в чате.
+    run_reload=True — сразу прогнать перезагрузку (DoReload)."""
+    app = await get_app()
+    await app.call("SetScript", handle=app._app_handle, qScript=script)
+    result = {"saved": True}
+    if run_reload:
+        rr = await app.call("DoReload", handle=app._app_handle, qMode=0)
+        result["reload_done"] = bool(rr.get("qReturn"))
+    return result
+
+
+@mcp.tool()
+async def qlik_check_script(script: str) -> dict:
+    """Проверить скрипт без сохранения: Engine вернёт синтаксические ошибки.
+    Не меняет приложение."""
+    app = await get_app()
+    r = await app.call("CheckScriptSyntax", handle=app._app_handle,
+                       qScript=script)
+    return {"errors": r.get("qErrors", []),
+            "ok": not r.get("qErrors")}
+
+
+@mcp.tool()
+async def qlik_get_data_model() -> dict:
+    """Модель данных активного приложения: таблицы, поля, число строк,
+    ключевые поля (для построения схемы звезда/снежинка/link)."""
+    app = await get_app()
+    r = await app.call("GetTablesAndKeys", handle=app._app_handle,
+                       qWindowSize={"qcx": 0, "qcy": 0},
+                       qNullSize=0, qCellApproximation=0,
+                       qMaxNbrOfFldVals=0)
+    out = []
+    for t in r.get("qTables", []):
+        out.append({
+            "table": t.get("qName"),
+            "rows": t.get("qNoOfRows"),
+            "fields": [{"name": f.get("qName"),
+                        "is_key": bool(f.get("qIsKey")),
+                        "tags": f.get("qTags", []),
+                        "distinct": f.get("qNoOfDistinctValues"),
+                        "is_hidden": bool(f.get("qIsHidden"))}
+                       for f in t.get("qFields", [])],
+        })
+    # синтетические ключи вылезут как таблицы с именем "$Syn<n> Table"
+    synthetic = [t["table"] for t in out if str(t["table"]).startswith("$Syn")]
+    return {"tables": out, "synthetic_keys": synthetic,
+            "warnings": (["есть синтетические ключи — модель нужно развязать"]
+                         if synthetic else [])}
+
+
+@mcp.tool()
+async def qlik_get_data_lineage() -> dict:
+    """Откуда данные: источники активного приложения (линейдж) —
+    Cloud: REST /data/metadata; on-prem: QRS app metadata; Desktop: из скрипта."""
+    mode = os.environ["QLIK_MODE"]
+    ref = os.environ.get("QLIK_APP_ID") or ""
+    if mode == "cloud" and ref:
+        meta = await get_rest().get_one(f"/api/v1/apps/{ref}/data/metadata")
+        return {"sources": [
+            {"path": c.get("name"), "type": c.get("contentInfo", {}).get("type")}
+            for c in (meta.get("connections") or [])]}
+    if mode == "onprem" and ref:
+        meta = await get_rest().get(f"/qrs/app/{ref}/datametadata")
+        return {"sources": (meta or {}).get("connections", [])}
+    # desktop и fallback: парсим скрипт на LIB CONNECT
+    app = await get_app()
+    r = await app.call("GetScript", handle=app._app_handle)
+    return {"sources": LIB_CONNECT.findall(r.get("qScript", "")),
+            "note": "извлечено из скрипта по LIB CONNECT"}
+
+
+# ══════════════════════════════════════════════════════════════════════════
+# БЛОК 11. Запуск
+# ══════════════════════════════════════════════════════════════════════════
+
+if __name__ == "__main__":
+    mcp.run()
