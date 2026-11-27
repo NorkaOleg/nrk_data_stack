@@ -8,7 +8,8 @@ MCP-сервер Qlik: один файл, три режима (QLIK_MODE):
 Зависимости: pip install "mcp[cli]" httpx "websockets<14"
 """
 
-import os, re, json, ssl, asyncio, secrets
+import os, re, json, ssl, asyncio, secrets, time
+from datetime import datetime, timedelta
 from pathlib import Path
 
 import json
@@ -331,7 +332,9 @@ async def get_app() -> QixEngine:
 # ══════════════════════════════════════════════════════════════════════════
 
 @mcp.tool()
-async def qlik_query(dims: list, meas: list, limit: int = 100) -> dict:
+async def qlik_query(dims: list, meas: list, limit: int = 100,
+                     expect_period: str | None = None,
+                     exclude_null: bool = False) -> dict:
     """Достать данные из активного приложения Qlik: измерения + меры.
 
     meas — выражения Qlik Sense. Фильтрация — ТОЛЬКО set-анализ.
@@ -346,8 +349,6 @@ async def qlik_query(dims: list, meas: list, limit: int = 100) -> dict:
       Sum({<Дата={">=14.02.2015<15.02.2015"}>} [Сумма])
     Никогда не пиши Дата={'14.02.2015'} — литерал совпадает только с 00:00:00.
 
-
-
     ЖЁСТКИЕ ОГРАНИЧЕНИЯ:
     - внутри <...> — ТОЛЬКО имена полей модели (Дата, Месяц, %Контрагент_Key),
       выражения вроде Date(Floor(...)) ЗАПРЕЩЕНЫ;
@@ -356,53 +357,70 @@ async def qlik_query(dims: list, meas: list, limit: int = 100) -> dict:
     - следи за парностью скобок: Sum({<Поле={...}>} [Поле]) — ровно так.
     Функций SUMIF, AGGREGATE, PEEK, PREVIOUS в выражениях Sense НЕТ.
     Для скалярного результата (одно число) используй тулзу qlik_eval.
+    Для типовых расчётов (группировка + фильтры + p()) используй декларативную
+    тулзу engine_query — она сама соберёт set-анализ из проверенных шаблонов.
+
+    Дополнительно:
+    - expect_period='01.02.2015..28.02.2015' — проверка, какой период реально
+      покрыт результатом (защита от молчаливого нуля);
+    - exclude_null=True — исключить NULL-группу измерений с предупреждением.
     """
-
     app = await get_app()
-    hcdef = {
-        "qInfo": {"qType": "hc"},
-        "qHyperCubeDef": {
-            "qDimensions": [{"qDef": {"qFieldDefs": [d], "qFieldLabels": [d]}}
-                            for d in dims],
-            "qMeasures": [{"qDef": {"qDef": m}} for m in meas],
-            "qInitialDataFetch": [{"qTop": 0, "qLeft": 0,
-                                   "qWidth": len(dims) + len(meas),
-                                   "qHeight": limit}],
-        },
-    }
-    obj = await app.call("CreateSessionObject", handle=app._app_handle,
-                         qProp=hcdef)
-    h = obj["qReturn"]["qHandle"]
+    t0 = time.perf_counter()
+
+    if limit > MAX_ROWS_LIMIT:
+        return {"error": f"limit={limit} превышает {MAX_ROWS_LIMIT}. Уменьши выборку."}
+    if (len(dims) + len(meas)) * limit > MAX_CELLS_LIMIT:
+        return {"error": f"колонки×строки = {(len(dims) + len(meas)) * limit} "
+                         f"превышают {MAX_CELLS_LIMIT}. Сузь dims/meas или limit."}
+
+    # предвалидация: измерения — кросс-чек по модели, меры — CheckExpression
+    errors, alive = [], []
     try:
-        lay = await app.call("GetLayout", handle=h)
-        root = lay.get("qLayout") or lay
-        hc = root["qHyperCube"]
-        headers = ([c["qFallbackTitle"] for c in hc["qDimensionInfo"]] +
-                   [c["qFallbackTitle"] for c in hc["qMeasureInfo"]])
-        rows = []
-        for page in hc.get("qDataPages", []):
-            for row in page.get("qMatrix", []):
-                rows.append([None if v.get("qIsNull") else v.get("qText")
-                             for v in row])
-                total = hc.get("qSize", {}).get("qcy", len(rows))
-        errors = []
-        for i, mi in enumerate(hc.get("qMeasureInfo", [])):
-            if str(mi.get("qMin")) == "NaN" or str(mi.get("qMax")) == "NaN":
+        known = await model_fields(app)
+    except Exception:
+        known = None
+    good_dims = list(dims)
+    if known is not None:
+        good_dims = [d for d in dims if d in known]
+        for d in dims:
+            if d not in good_dims:
                 errors.append({
-                    "measure": meas[i],
-                    "engine_error": ("мера не вычислилась (qMin/qMax = NaN): "
-                                     "неверное выражение или неизвестная функция. "
-                                     "В Qlik Sense нет SUMIF/AGGREGATE/PEEK — "
-                                     "используй set-анализ: Sum({<...>} [Сумма])"),
+                    "measure": d,
+                    "engine_error": f"измерение '{d}' НЕ найдено в модели "
+                                    "(движок свернул бы его в итог-тотал). "
+                                    "Проверь имя через qlik_field_stats.",
                 })
+    for m in meas:
+        v = await validate_expression(app, m)
+        if v["ok"]:
+            alive.append(m)
+        else:
+            why = (f"неизвестное поле(я) {v['bad_fields']}" if v["bad_fields"]
+                   else f"неверное выражение: {v['bad_expr']}")
+            errors.append({
+                "measure": m,
+                "engine_error": f"отклонено ДО выполнения (CheckExpression): {why}",
+            })
 
-    finally:
-        await app.call("DestroySessionObject", handle=app._app_handle,
-                       qId=obj["qReturn"]["qGenericId"])
-    return {"columns": headers, "rows": rows,
-            "total_rows": total, "truncated": total > limit,
-            "measure_errors": errors}
+    if meas and not alive:
+        return {"columns": [], "rows": [], "total_rows": 0, "truncated": False,
+                "measure_errors": errors,
+                "tool_call_seconds": round(time.perf_counter() - t0, 3)}
 
+    res = await run_hypercube(app, good_dims, alive, limit,
+                              exclude_null=exclude_null)
+    res["measure_errors"] = res.get("measure_errors", []) + errors
+
+    if expect_period and alive:
+        pc = []
+        for e in alive:
+            chk = await period_check(app, e, expect_period)
+            pc.append({"measure": e, **chk})
+        res["period_check"] = pc
+
+    res["tool_call_seconds"] = round(time.perf_counter() - t0, 3)
+    return res
 
 @mcp.tool()
 async def qlik_eval(expression: str) -> dict:
@@ -441,7 +459,6 @@ async def qlik_field_stats(field: str) -> dict:
     try:
         lay = await app.call("GetLayout", handle=h)
         root = lay.get("qLayout") or lay
-        print("RAW:", json.dumps(root["qListObject"], ensure_ascii=False)[:2000])
         dim_info = root["qListObject"]["qDimensionInfo"]
         info = dim_info[0] if isinstance(dim_info, list) else dim_info
         values = []
@@ -460,6 +477,361 @@ async def qlik_field_stats(field: str) -> dict:
     return {"field": field, "distinct": info.get("qCardinal"),
             "sample": values}
 
+
+
+# ══════════════════════════════════════════════════════════════════════════
+# БЛОК 6Б. Фаза 1: предвалидация, period_check, декларативный engine_query
+# ══════════════════════════════════════════════════════════════════════════
+
+MAX_ROWS_LIMIT = 5000     # жёсткий отказ ДО вызова движка
+MAX_CELLS_LIMIT = 9900    # колонки × строки
+DATE_FIELD = "Дата"       # поле дат модели (при мульти-дэше вынести в FIELD_MAP)
+
+EXPR_CACHE: dict = {}     # (app_key, expr) -> результат валидации
+MODEL_FIELDS: dict = {}   # app_key -> множество имён полей модели
+
+
+def _app_key() -> str:
+    return (os.environ.get("QLIK_APP_ID") or os.environ.get("QLIK_APP_PATH")
+            or "default")
+
+
+async def model_fields(app) -> set:
+    """Кешированный список полей модели активного приложения."""
+    if id(app) not in MODEL_FIELDS:
+        r = await app.call("GetTablesAndKeys", handle=app._app_handle,
+                           qWindowSize={"qcx": 10000, "qcy": 10000},
+                           qNullSize={"qcx": 0, "qcy": 0}, qCellHeight=30,
+                           qSyntheticMode=False, qIncludeSysVars=False)
+        flds = set()
+        for t in (r.get("qtr") or []):
+            for f in (t.get("qFields") or []):
+                if f.get("qName"):
+                    flds.add(f["qName"])
+        MODEL_FIELDS[id(app)] = flds
+    return MODEL_FIELDS[id(app)]
+
+
+async def validate_expression(app, expr: str) -> dict:
+    """Предвалидация ДО гиперкуба: CheckExpression (синтаксис + неизвестные
+    поля) + GetFieldsFromExpression (кросс-чек полей по модели).
+    Кеш на (сессия, expr)."""
+    key = (id(app), expr)
+    if key in EXPR_CACHE:
+        return {**EXPR_CACHE[key], "cached": True}
+
+    out = {"expanded": expr, "bad_fields": [], "bad_expr": [],
+           "ok": True, "cached": False}
+
+    # 1. Раскрытие $() и грубый синтаксис
+    try:
+        r = await app.call("ExpandExpression", handle=app._app_handle,
+                           qExpression=expr)
+        out["expanded"] = r.get("qExpandedExpression", expr)
+    except RuntimeError as e:
+        out.update(ok=False, bad_expr=[str(e)])
+        EXPR_CACHE[key] = out
+        return out
+
+    # 2. CheckExpression: параметр называется qExpr (не qExpression!).
+    #    qBadFieldNames — ПОЗИЦИИ, имена вырезаем из строки по qFrom/qCount
+    try:
+        chk = await app.call("CheckExpression", handle=app._app_handle,
+                             qExpr=expr)
+        err = (chk.get("qErrorMsg") or "").strip()
+        bad = [expr[r_.get("qFrom", 0):r_.get("qFrom", 0) + r_.get("qCount", 0)]
+               for r_ in (chk.get("qBadFieldNames") or [])]
+        if err or bad:
+            out["ok"] = False
+            if bad: out["bad_fields"] = sorted(set(bad))
+            if err: out["bad_expr"] = [err]
+            EXPR_CACHE[key] = out
+            return out
+    except RuntimeError:
+        pass   # если движок не поддержал — поймает NaN-детектор постфактум
+
+    # 3. Кросс-чек: какие поля реально участвуют, есть ли они в модели
+    try:
+        r2 = await app.call("GetFieldsFromExpression", handle=app._app_handle,
+                            qExpr=expr)
+        used = set(r2.get("qFieldNames") or [])
+        known = await model_fields(app)
+        unknown = sorted(f for f in used if f and f not in known)
+        if unknown:
+            out["ok"] = False
+            out["bad_fields"] = unknown
+    except RuntimeError:
+        pass   # без кросс-чека, но синтаксическая валидация уже сделана
+
+    EXPR_CACHE[key] = out
+    return out
+
+
+async def run_hypercube(app, dims: list, meas: list, limit: int,
+                        sort_by: str | None = None,
+                        exclude_null: bool = False) -> dict:
+    """Общая дорожка гиперкуба для qlik_query и engine_query.
+    Возвращает columns/rows/total_rows/truncated + NaN-детектор мер."""
+    hcdef = {
+        "qInfo": {"qType": "hc"},
+        "qHyperCubeDef": {
+            "qDimensions": [{"qDef": {"qFieldDefs": [d], "qFieldLabels": [d]}}
+                            for d in dims],
+            "qMeasures": [{"qDef": {"qDef": m}} for m in meas],
+            "qInitialDataFetch": [{"qTop": 0, "qLeft": 0,
+                                   "qWidth": len(dims) + len(meas),
+                                   "qHeight": limit}],
+        },
+    }
+    obj = await app.call("CreateSessionObject", handle=app._app_handle,
+                         qProp=hcdef)
+    h = obj["qReturn"]["qHandle"]
+    rows, dropped, total, errors = [], 0, 0, []
+    try:
+        lay = await app.call("GetLayout", handle=h)
+        root = lay.get("qLayout") or lay
+        hc = root["qHyperCube"]
+        headers = ([c["qFallbackTitle"] for c in hc["qDimensionInfo"]] +
+                   [c["qFallbackTitle"] for c in hc["qMeasureInfo"]])
+        total = hc.get("qSize", {}).get("qcy", 0)
+        for page in hc.get("qDataPages", []):
+            for row in page.get("qMatrix", []):
+                rows.append([None if v.get("qIsNull") else v.get("qText")
+                             for v in row])
+
+        if sort_by and sort_by in headers:
+            col = headers.index(sort_by)
+            reverse = col >= len(dims)   # меры — по убыванию
+            def _key(r):
+                v = r[col]
+                try:
+                    return (0, float(v))
+                except (TypeError, ValueError):
+                    return (1, str(v) or "")
+            rows.sort(key=_key, reverse=reverse)
+
+        if exclude_null and dims and rows and any(r[0] is None for r in rows):
+            kept = [r for r in rows if r[0] is not None]
+            dropped = len(rows) - len(kept)
+            rows = kept
+
+        for i, mi in enumerate(hc.get("qMeasureInfo", [])):
+            if str(mi.get("qMin")) == "NaN" or str(mi.get("qMax")) == "NaN":
+                errors.append({
+                    "measure": meas[i],
+                    "engine_error": ("мера не вычислилась (qMin/qMax = NaN): "
+                                     "неверное выражение или неизвестная функция. "
+                                     "В Qlik Sense нет SUMIF/AGGREGATE/PEEK — "
+                                     "используй set-анализ: Sum({<...>} [Сумма])"),
+                })
+    finally:
+        await app.call("DestroySessionObject", handle=app._app_handle,
+                       qId=obj["qReturn"]["qGenericId"])
+
+    res = {"columns": headers, "rows": rows, "total_rows": total,
+           "truncated": total > limit, "measure_errors": errors}
+    if dropped:
+        res["null_group_warning"] = (
+            f"Исключена NULL-группа измерений ({dropped} строк). "
+            "Проверь, не прятала ли она значимую долю итога.")
+    return res
+
+
+def _extract_set(expr: str) -> str | None:
+    """Первый set-модификатор {<...>} с учётом вложенности скобок и кавычек."""
+    i = expr.find("{<")
+    if i < 0:
+        return None
+    depth, j, q = 0, i, None
+    while j < len(expr):
+        c = expr[j]
+        if q:
+            if c == q:
+                q = None
+        elif c in "'\"":
+            q = c
+        elif c == "<":
+            depth += 1
+        elif c == ">":
+            depth -= 1
+            if depth == 0:
+                return expr[i + 2:j]
+        j += 1
+    return None
+
+
+def _eval_text(r) -> str | None:
+    if isinstance(r, dict):
+        v = r.get("qValue", r.get("qReturn", r))
+        return v.get("qText") if isinstance(v, dict) else v
+    return r
+
+
+async def period_check(app, expr: str, expect: str) -> dict:
+    """Фактический период, покрытый результатом, против ожидаемого.
+    expect: '01.02.2015..28.02.2015'. Измеряет Min/Max поля дат ВНУТРИ
+    того же set-модификатора, что и мера."""
+    mod = _extract_set(expr)
+    core = f"{{<{mod}>}} " if mod else ""
+    out = {"expected": expect, "ok": False, "actual": None,
+           "actual_rows": None, "verdict": ""}
+    try:
+        rmin = _eval_text(await app.call(
+            "Evaluate", handle=app._app_handle,
+            qExpression=f"Min({core}[{DATE_FIELD}])"))
+        rmax = _eval_text(await app.call(
+            "Evaluate", handle=app._app_handle,
+            qExpression=f"Max({core}[{DATE_FIELD}])"))
+        rcnt = _eval_text(await app.call(
+            "Evaluate", handle=app._app_handle,
+            qExpression=f"Count({core}[{DATE_FIELD}])"))
+    except RuntimeError as e:
+        out["verdict"] = f"не удалось измерить период: {e}"
+        return out
+    if not rmin or not rmax or str(rmin) in ("-", "None") or str(rmax) in ("-", "None"):
+        out["actual_rows"] = 0
+        out["verdict"] = ("Результат ПУСТОЙ: период не покрыт. Скорее всего, "
+                          "литерал не совпал со значениями поля (молчаливый ноль).")
+        return out
+    out["actual"] = f"{rmin}..{rmax}"
+    try:
+        out["actual_rows"] = int(str(rcnt).strip())
+    except (ValueError, TypeError):
+        pass   # счётчик не критичен — период важнее
+    try:
+        amin = datetime.strptime(str(rmin)[:10], "%d.%m.%Y")
+        amax = datetime.strptime(str(rmax)[:10], "%d.%m.%Y")
+        efrom, eto = expect.split("..")
+        efrom = datetime.strptime(efrom.strip(), "%d.%m.%Y")
+        eto = datetime.strptime(eto.strip(), "%d.%m.%Y")
+        out["ok"] = efrom <= amin and amax <= eto
+        out["verdict"] = ("период совпал" if out["ok"] else
+                          f"данные лежат ВНЕ ожидаемого периода "
+                          f"({out['actual']} против {expect}) — проверь литералы")
+    except ValueError:
+        out["verdict"] = f"не удалось разобрать даты: actual={out['actual']}"
+    return out
+
+
+AGGS = {"sum": "Sum", "count": "Count", "min": "Min", "max": "Max", "avg": "Avg"}
+
+
+def build_set_part(f: dict) -> str:
+    """Один фильтр -> фрагмент set-модификатора (проверенные формы)."""
+    fld, op, vals = f["field"], f.get("op", "in"), f["values"]
+    if op == "between":                                   # диапазон: двойные кавычки
+        return f'{fld}={{">={vals[0]}<={vals[1]}"}}'
+    if op in ("gte", "gt", "lte", "lt"):
+        sign = {"gte": ">=", "gt": ">", "lte": "<=", "lt": "<"}[op]
+        return f'{fld}={{"{sign}{vals[0]}"}}'
+    if op == "ne":                                        # исключение
+        return f"{fld}-={{'{vals[0]}'}}"
+    lits = ", ".join(f"'{v}'" for v in vals)              # in/eq: одинарные кавычки
+    return f"{fld}={{{lits}}}"
+
+
+@mcp.tool()
+async def engine_query(group_by: list[str] | None = None,
+                       metrics: list[dict] | None = None,
+                       filters: list[dict] | None = None,
+                       p_filter: dict | None = None,
+                       sort_by: str | None = None,
+                       limit: int = 100) -> dict:
+    """Декларативный запрос к активному приложению: группировка, меры, фильтры.
+    НЕ требует знания синтаксиса Qlik — сервер сам соберёт set-анализ.
+    metrics: [{'field': 'Сумма', 'agg': 'sum'}]   (agg: sum/count/min/max/avg)
+    filters: [{'field': 'Дата', 'op': 'between', 'values': ['01.02.2015','28.02.2015']}]
+             op: between|gte|lte|gt|lt|in|eq|ne; даты — DD.MM.YYYY.
+    p_filter: контрагенты/клиенты, торговавшие в периоде:
+              {'field': '%Контрагент_Key', 'date_from': '01.02.2015', 'date_to': '28.02.2015'}
+    Пример: контрагенты с реализациями в феврале 2015, выручка за весь период
+            → Кафе Сказка 282000, Межрегионинтерснабсбыт 55000, итого 337000."""
+    app = await get_app()
+    t0 = time.perf_counter()
+    if limit > MAX_ROWS_LIMIT:
+        return {"error": f"limit={limit} превышает {MAX_ROWS_LIMIT}. Уменьши выборку."}
+
+
+    try:
+        fields_known = await model_fields(app)
+    except Exception as e:
+        return {"error": f"не удалось прочитать модель: {e}",
+                "tool_call_seconds": round(time.perf_counter() - t0, 3)}
+
+    errors: list[dict] = []
+
+    # 1. Кросс-чек всех полей декларации по модели — ДО обращения к движку
+    def _check(fld):
+        if fld not in fields_known:
+            errors.append({"field": fld,
+                           "engine_error": f"поле '{fld}' НЕ найдено в модели "
+                           f"(движок посчитал бы его как 0 и вернул правдоподобный "
+                           f"итог). Доступные поля: {sorted(fields_known)}"})
+    for d in (group_by or []):
+        _check(d)
+    for m in (metrics or []):
+        _check(m["field"])
+    for f in (filters or []):
+        _check(f["field"])
+    if errors:
+        return {"columns": [], "rows": [], "total_rows": 0,
+                "measure_errors": errors,
+                "tool_call_seconds": round(time.perf_counter() - t0, 3)}
+
+    # 2. Сборка set-анализа из декларации
+    parts = [build_set_part(f) for f in (filters or [])]
+    if p_filter:
+        d_rng = f'>={p_filter["date_from"]}<={p_filter["date_to"]}'
+        pf = p_filter["field"]
+        parts.append(f'{pf}=p({{<Дата={{"{d_rng}"}}>}} {pf})')
+    set_str = f"{{<{', '.join(parts)}>}} " if parts else ""
+
+    # 3. Меры + валидация
+    meas, alive = [], []
+    for m in (metrics or []):
+        expr = f"{AGGS[m['agg'].lower()]}({set_str}[{m['field']}])"
+        v = await validate_expression(app, expr)
+        if v["ok"]:
+            alive.append(expr)
+        else:
+            errors.append({"measure": expr, "engine_error":
+                           f"отклонено ДО выполнения: {v['bad_expr'] or v['bad_fields']}"})
+    if (metrics or []) and not alive:
+        return {"columns": [], "rows": [], "total_rows": 0,
+                "measure_errors": errors,
+                "tool_call_seconds": round(time.perf_counter() - t0, 3)}
+
+    # 4. Гиперкуб (NULL-группы не прячутся — по умолчанию exclude_null=True)
+    res = await run_hypercube(app, dims=group_by or [], meas=alive,
+                              limit=min(limit, MAX_ROWS_LIMIT),
+                              sort_by=sort_by, exclude_null=True)
+    res["measure_errors"] = res.get("measure_errors", []) + errors
+
+    # 5. period_check: фактическое покрытие периода для between-фильтров по датам
+    pc = []
+    for f in (filters or []):
+        if f["field"] == DATE_FIELD and f.get("op") == "between":
+            rng = f'{f["values"][0]}..{f["values"][1]}'
+            for e in alive:
+                pc.append({"measure": e,
+                           **await period_check(app, e, rng)})
+    if pc:
+        res["period_check"] = pc
+
+    res["tool_call_seconds"] = round(time.perf_counter() - t0, 3)
+    return res
+
+
+@mcp.tool()
+async def qlik_check_expression(expr: str) -> dict:
+    """Проверить выражение Qlik Sense без вычисления: синтаксис, неизвестные
+    функции, неизвестные поля. Дёшево (миллисекунды). Вызывай ПЕРЕД тем,
+    как строить сложное выражение, — молчаливый ноль здесь ловится сразу."""
+    app = await get_app()
+    t0 = time.perf_counter()
+    res = await validate_expression(app, expr)
+    res["tool_call_seconds"] = round(time.perf_counter() - t0, 3)
+    return res
 
 
 # ══════════════════════════════════════════════════════════════════════════
