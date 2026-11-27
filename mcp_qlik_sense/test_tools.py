@@ -29,7 +29,37 @@ async def main():
     # 3. Модель данных (группа 3)
     show("qlik_get_data_model", await server.qlik_get_data_model())
 
+    show("qlik_query (сумма по месяцам)",
+    await server.qlik_query(dims=["Месяц"], meas=["Sum([Сумма])"]))
+    show("qlik_field_stats", await server.qlik_field_stats(field="Контрагент"))
 
+    show("qlik_eval (set-анализ, февраль)",
+         await server.qlik_eval(
+             'Sum({<Дата={">=01.02.2015<=28.02.2015"}>} [Сумма])'))
+
+    show("qlik_query (здоровый)",
+         await server.qlik_query(dims=["Месяц"], meas=["Sum([Сумма])"], limit=10))
+
+    show("qlik_query (кривое выражение)",
+         await server.qlik_query(dims=[], meas=["SUMIF(x, y, z)"], limit=5))
+
+
+    show("qlik_query (set-анализ, копия шаблона)",
+         await server.qlik_query(dims=[],
+             meas=["Sum({<Месяц={'01.02.2015'}>} [Сумма])"], limit=5))
+    
+    show("qlik_query (p(), копия шаблона)",
+         await server.qlik_query(dims=[],
+             meas=["Sum({<%Контрагент_Key=p({<Дата={\">=01.02.2015<=28.02.2015\"}>} %Контрагент_Key)>} [Сумма])"],
+             limit=5))
+
+    show("qlik_field_stats (Месяц)",
+         await server.qlik_field_stats(field="Месяц"))
+
+    show("qlik_query (Месяц, текстовый литерал)",
+         await server.qlik_query(dims=[],
+             meas=["Sum({<Месяц={'февр. 2015'}>} [Сумма])"], limit=5))
+    
 try:
     asyncio.run(main())
 except Exception:

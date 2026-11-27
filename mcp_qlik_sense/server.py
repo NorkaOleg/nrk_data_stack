@@ -11,6 +11,7 @@ MCP-сервер Qlik: один файл, три режима (QLIK_MODE):
 import os, re, json, ssl, asyncio, secrets
 from pathlib import Path
 
+import json
 import httpx
 import websockets
 from mcp.server.mcpserver import MCPServer
@@ -330,18 +331,135 @@ async def get_app() -> QixEngine:
 # ══════════════════════════════════════════════════════════════════════════
 
 @mcp.tool()
-async def qlik_query(dims: list[str], meas: list[str], limit: int = 100) -> dict:
-    """Достать данные из активного приложения Qlik: измерения + меры."""
+async def qlik_query(dims: list, meas: list, limit: int = 100) -> dict:
+    """Достать данные из активного приложения Qlik: измерения + меры.
+
+    meas — выражения Qlik Sense. Фильтрация — ТОЛЬКО set-анализ.
+    Проверенные шаблоны (копируй ПОСИМВОЛЬНО, меняй только поля и значения):
+    Сумма за период:
+      Sum({<Дата={">=01.02.2015<=28.02.2015"}>} [Сумма])
+    За месяц (Месяц — дата первого числа месяца, текст вида 'февр. 2015'):
+      Sum({<Месяц={'февр. 2015'}>} [Сумма])
+    Сумма ВСЕХ продаж контрагентов, торговавших в периоде (p-функция):
+      Sum({<%Контрагент_Key=p({<Дата={">=01.02.2015<=28.02.2015"}>} %Контрагент_Key)>} [Сумма])
+    Точный день (Дата содержит ВРЕМЯ — точное равенство не работает!):
+      Sum({<Дата={">=14.02.2015<15.02.2015"}>} [Сумма])
+    Никогда не пиши Дата={'14.02.2015'} — литерал совпадает только с 00:00:00.
+
+
+
+    ЖЁСТКИЕ ОГРАНИЧЕНИЯ:
+    - внутри <...> — ТОЛЬКО имена полей модели (Дата, Месяц, %Контрагент_Key),
+      выражения вроде Date(Floor(...)) ЗАПРЕЩЕНЫ;
+    - литералы дат — формат DD.MM.YYYY (01.02.2015), НЕ ISO (2015-02-01);
+    - диапазоны — в двойных кавычках {"..."}, литералы — в одинарных {'...'};
+    - следи за парностью скобок: Sum({<Поле={...}>} [Поле]) — ровно так.
+    Функций SUMIF, AGGREGATE, PEEK, PREVIOUS в выражениях Sense НЕТ.
+    Для скалярного результата (одно число) используй тулзу qlik_eval.
+    """
+
     app = await get_app()
-    return await app.query_data(dims, meas, limit)
+    hcdef = {
+        "qInfo": {"qType": "hc"},
+        "qHyperCubeDef": {
+            "qDimensions": [{"qDef": {"qFieldDefs": [d], "qFieldLabels": [d]}}
+                            for d in dims],
+            "qMeasures": [{"qDef": {"qDef": m}} for m in meas],
+            "qInitialDataFetch": [{"qTop": 0, "qLeft": 0,
+                                   "qWidth": len(dims) + len(meas),
+                                   "qHeight": limit}],
+        },
+    }
+    obj = await app.call("CreateSessionObject", handle=app._app_handle,
+                         qProp=hcdef)
+    h = obj["qReturn"]["qHandle"]
+    try:
+        lay = await app.call("GetLayout", handle=h)
+        root = lay.get("qLayout") or lay
+        hc = root["qHyperCube"]
+        headers = ([c["qFallbackTitle"] for c in hc["qDimensionInfo"]] +
+                   [c["qFallbackTitle"] for c in hc["qMeasureInfo"]])
+        rows = []
+        for page in hc.get("qDataPages", []):
+            for row in page.get("qMatrix", []):
+                rows.append([None if v.get("qIsNull") else v.get("qText")
+                             for v in row])
+                total = hc.get("qSize", {}).get("qcy", len(rows))
+        errors = []
+        for i, mi in enumerate(hc.get("qMeasureInfo", [])):
+            if str(mi.get("qMin")) == "NaN" or str(mi.get("qMax")) == "NaN":
+                errors.append({
+                    "measure": meas[i],
+                    "engine_error": ("мера не вычислилась (qMin/qMax = NaN): "
+                                     "неверное выражение или неизвестная функция. "
+                                     "В Qlik Sense нет SUMIF/AGGREGATE/PEEK — "
+                                     "используй set-анализ: Sum({<...>} [Сумма])"),
+                })
+
+    finally:
+        await app.call("DestroySessionObject", handle=app._app_handle,
+                       qId=obj["qReturn"]["qGenericId"])
+    return {"columns": headers, "rows": rows,
+            "total_rows": total, "truncated": total > limit,
+            "measure_errors": errors}
+
+
+@mcp.tool()
+async def qlik_eval(expression: str) -> dict:
+    """Вычислить произвольное выражение Qlik и вернуть скалярный результат.
+    Поддерживает set-анализ и p(): например Sum({<Дата={">=01.02.2015<=28.02.2015"}>} [Сумма])."""
+    app = await get_app()
+    r = await app.call("Evaluate", handle=app._app_handle,
+                       qExpression=expression)
+    if isinstance(r, dict):
+        v = r.get("qValue", r.get("qReturn", r))
+        if isinstance(v, dict):
+            return {"expression": expression,
+                    "result": v.get("qText"), "numeric": v.get("qNumber")}
+        return {"expression": expression, "result": v}
+    return {"expression": expression, "result": r}
+
+
 
 
 @mcp.tool()
 async def qlik_field_stats(field: str) -> dict:
     """Кардинальность и описание поля текущего приложения."""
     app = await get_app()
-    r = await app.call("GetFieldDescription", qFieldName=field)
-    return {"cardinal": r["qFieldDescription"]["qCardinal"]}
+    lstdef = {
+        "qInfo": {"qType": "lst"},
+        "qListObjectDef": {
+            "qFrequencyMode": "N",
+            "qDef": {"qFieldDefs": [field], "qFieldLabels": [field]},
+            "qInitialDataFetch": [{"qTop": 0, "qLeft": 0,
+                                   "qHeight": 10, "qWidth": 1}],
+        },
+    }
+    obj = await app.call("CreateSessionObject", handle=app._app_handle,
+                         qProp=lstdef)
+    h = obj["qReturn"]["qHandle"]
+    try:
+        lay = await app.call("GetLayout", handle=h)
+        root = lay.get("qLayout") or lay
+        print("RAW:", json.dumps(root["qListObject"], ensure_ascii=False)[:2000])
+        dim_info = root["qListObject"]["qDimensionInfo"]
+        info = dim_info[0] if isinstance(dim_info, list) else dim_info
+        values = []
+        for page in root["qListObject"].get("qDataPages", []):
+            matrix = page.get("qMatrix", []) if isinstance(page, dict) else page
+            for row in matrix:
+                if isinstance(row, dict):
+                    values.append(row.get("qText"))
+                elif isinstance(row, list) and row:
+                    cell = row[0]
+                    values.append(cell.get("qText") if isinstance(cell, dict)
+                                  else cell)
+    finally:
+        await app.call("DestroySessionObject", handle=app._app_handle,
+                       qId=obj["qReturn"]["qGenericId"])
+    return {"field": field, "distinct": info.get("qCardinal"),
+            "sample": values}
+
 
 
 # ══════════════════════════════════════════════════════════════════════════
