@@ -1353,7 +1353,556 @@ async def qlik_get_data_lineage() -> dict:
 
 
 # ══════════════════════════════════════════════════════════════════════════
-# БЛОК 11. Запуск
+# БЛОК 12 (фаза 2, v2). Экстрактор метаданных приложения:
+# снимок JSON + автодифф + рендер Markdown.
+# Исправления против v1:
+#   1) объекты листов берутся через GetChildInfos у каждого листа
+#      (в общем списке app objects их нет — причина "objects: 0");
+#   2) названия мастер-элементов из qData ("/qMeta/title") с фолбэком
+#      GetObject -> GetProperties -> qMetaDef.title;
+#   3) переменные: определение из qDefinition (+ фолбэк GetVariableById);
+#   4) классификация UI: _classify_app понижает model -> presentation,
+#      если есть листы с объектами / мастер-элементы (kind_note);
+#   5) file_sources: файловые источники без LIB CONNECT (lib://*.xlsx...);
+#   6) повторный снимок в ту же секунду не затирает предыдущий (суффикс _2..),
+#      дифф всегда берётся по latest.json ДО перезаписи.
+# Использует из основной части файла: mcp, get_app, _classify, model_fields,
+# QixEngine, re, json, os, time, datetime, Path.
+# ══════════════════════════════════════════════════════════════════════════
+
+import hashlib
+
+SNAPSHOTS_DIR = Path("snapshots")
+DOCS_DIR = Path("docs")
+SNAPSHOT_VERSION = 2
+
+_FILE_SOURCE = re.compile(
+    r"(?i)lib://[^'\"\]]+?\.(xlsx|xlsm|xls|csv|txt|tsv|parquet|json)")
+
+
+def _app_ref() -> str:
+    return (os.environ.get("QLIK_APP_ID") or os.environ.get("QLIK_APP_PATH")
+            or "default")
+
+
+def _safe_name(name: str) -> str:
+    return re.sub(r'[<>:"/\\|?*]', "_", name)
+
+
+def _uniq_path(p: Path) -> Path:
+    """snapshot_<штамп>.json: если файл с таким именем уже есть — суффикс _2.."""
+    if not p.exists():
+        return p
+    i = 2
+    while True:
+        q = p.with_name(f"{p.stem}_{i}{p.suffix}")
+        if not q.exists():
+            return q
+        i += 1
+
+
+def _object_title(props: dict) -> str:
+    meta = props.get("qMeta") or {}
+    md = meta.get("qMetaDef") or meta
+    return (meta.get("title") or md.get("title") or "")
+
+
+def _parse_object(obj_id: str, props: dict, sheet_title: str) -> dict:
+    """Свойства объекта листа -> компактное описание с выражениями."""
+    out = {
+        "id": obj_id,
+        "type": props.get("visualization")
+                or (props.get("qInfo") or {}).get("qType", "?"),
+        "sheet": sheet_title,
+        "title": _object_title(props),
+        "dimensions": [], "measures": [], "master_refs": [],
+    }
+    hc = props.get("qHyperCubeDef")
+    if isinstance(hc, dict):
+        for d in (hc.get("qDimensions") or []):
+            lib = d.get("qLibraryId")
+            if lib:
+                out["master_refs"].append({"kind": "dimension", "id": lib})
+            else:
+                flds = (d.get("qDef") or {}).get("qFieldDefs") or []
+                out["dimensions"].append(", ".join(map(str, flds)))
+        for m in (hc.get("qMeasures") or []):
+            lib = m.get("qLibraryId")
+            if lib:
+                out["master_refs"].append({"kind": "measure", "id": lib})
+            else:
+                expr = (m.get("qDef") or {}).get("qDef", "")
+                if expr:
+                    out["measures"].append(expr)
+    # одиночные меры (KPI и т.п.): qMeasure.qDef / labels.*.qStringExpression
+    qm = props.get("qMeasure")
+    if isinstance(qm, dict) and qm.get("qDef"):
+        out["measures"].append(qm["qDef"])
+    labels = props.get("labels")
+    if isinstance(labels, dict):
+        for v in labels.values():
+            if isinstance(v, dict) and v.get("qStringExpression"):
+                out["measures"].append(
+                    json.dumps(v["qStringExpression"], ensure_ascii=False))
+    return out
+
+
+async def _sheet_children(app, sheet_id: str) -> list:
+    """Объекты листа: в списке app objects их нет, только через GetChildInfos."""
+    try:
+        obj = await app.call("GetObject", handle=app._app_handle, qId=sheet_id)
+        h = obj["qReturn"]["qHandle"]
+        infos = await app.call(
+            "GetChildInfos", handle=h,
+            qOptions={"qTypes": ["chart", "masterobject", "masterobjectVisualization"],
+                      "qMaxNbrOfErrors": -1})
+        out = []
+        for ci in (infos.get("qInfos") or []):
+            out.append({"id": ci.get("qId"), "type": ci.get("qType")})
+        return out
+    except RuntimeError:
+        return []  # лист без детей — норма
+
+
+async def _object_props(app, obj_id: str) -> dict:
+    obj = await app.call("GetObject", handle=app._app_handle, qId=obj_id)
+    return await app.call("GetProperties", handle=obj["qReturn"]["qHandle"])
+
+
+async def _create_list(app, q_type: str, so: dict):
+    obj = await app.call("CreateSessionObject", handle=app._app_handle,
+                         qProp=so)
+    h = obj["qReturn"]["qHandle"]
+    gen_id = obj["qReturn"].get("qGenericId")
+    try:
+        lay = await app.call("GetLayout", handle=h)
+        return (lay.get("qLayout") or lay), h
+    finally:
+        if gen_id is not None:
+            try:
+                await app.call("DestroySessionObject", handle=app._app_handle,
+                               qId=gen_id)
+            except RuntimeError:
+                pass
+
+
+async def _master_measures(app) -> list:
+    so = {"qInfo": {"qId": "", "qType": "mlist"},
+          "qMeasureListDef": {"qType": "measure",
+              "qData": {"title": "/qMeta/title", "tags": "/qMeta/tags"},
+              "qInitialDataFetch": [{"qTop": 0, "qLeft": 0,
+                                     "qHeight": 500, "qWidth": 1}]}}
+    root, _ = await _create_list(app, "mlist", so)
+    out = []
+    for it in (root.get("qMeasureList") or {}).get("qItems") or []:
+        mid = (it.get("qInfo") or {}).get("qId")
+        title = (it.get("qMeta") or {}).get("title") \
+                or (it.get("qData") or {}).get("title") or ""
+        defn = None
+        try:
+            props = await _object_props(app, mid)
+            qm = props.get("qMeasure") or {}
+            defn = qm.get("qDef")
+            title = title or qm.get("qLabel") or _object_title(props)
+        except RuntimeError:
+            pass
+        out.append({"id": mid, "title": title, "definition": defn})
+    return out
+
+
+async def _master_dimensions(app) -> list:
+    so = {"qInfo": {"qId": "", "qType": "dlist"},
+          "qDimensionListDef": {"qType": "dimension",
+              "qData": {"fieldDefs": "/qDim/qFieldDefs",
+                        "title": "/qMeta/title"},
+              "qInitialDataFetch": [{"qTop": 0, "qLeft": 0,
+                                     "qHeight": 500, "qWidth": 1}]}}
+    root, _ = await _create_list(app, "dlist", so)
+    out = []
+    for it in (root.get("qDimensionList") or {}).get("qItems") or []:
+        did = (it.get("qInfo") or {}).get("qId")
+        title = (it.get("qMeta") or {}).get("title") \
+                or (it.get("qData") or {}).get("title") or ""
+        flds = (it.get("qData") or {}).get("fieldDefs")
+        if not flds:
+            try:
+                props = await _object_props(app, did)
+                flds = (props.get("qDim") or {}).get("qFieldDefs")
+                title = title or _object_title(props)
+            except RuntimeError:
+                flds = None
+        out.append({"id": did, "title": title,
+                    "field_defs": flds or []})
+    return out
+
+
+async def _master_visualizations(app) -> list:
+    so = {"qInfo": {"qId": "", "qType": "mobjlist"},
+          "qAppObjectListDef": {"qType": "masterobject",
+              "qData": {"title": "/qMeta/title",
+                        "objectType": "/qMeta/objectType"},
+              "qInitialDataFetch": [{"qTop": 0, "qLeft": 0,
+                                     "qHeight": 500, "qWidth": 1}]}}
+    root, _ = await _create_list(app, "mobjlist", so)
+    out = []
+    for it in (root.get("qAppObjectList") or {}).get("qItems") or []:
+        mid = (it.get("qInfo") or {}).get("qId")
+        title = (it.get("qMeta") or {}).get("title") \
+                or (it.get("qData") or {}).get("title") or ""
+        vtype = (it.get("qData") or {}).get("objectType")
+        try:
+            props = await _object_props(app, mid)
+            title = title or _object_title(props)
+            vtype = vtype or props.get("visualization") \
+                    or (props.get("qInfo") or {}).get("qType")
+        except RuntimeError:
+            pass
+        out.append({"id": mid, "title": title, "type": vtype})
+    return out
+
+
+async def _variables(app) -> list:
+    so = {"qInfo": {"qId": "", "qType": "varlist"},
+          "qVariableListDef": {
+              "qShowDefinition": True,
+              "qShowConfig": False, "qShowReserve": False,
+              "qData": {"tags": "/qMeta/tags"},
+              "qInitialDataFetch": [{"qTop": 0, "qLeft": 0,
+                                     "qHeight": 1000, "qWidth": 1}]}}
+    root, _ = await _create_list(app, "varlist", so)
+    out = []
+    for it in (root.get("qVariableList") or {}).get("qItems") or []:
+        meta = it.get("qMeta") or {}
+        name = meta.get("qName") or ""
+        defn = it.get("qDefinition")
+        if defn is None:
+            try:
+                vo = await app.call("GetVariableById", handle=app._app_handle,
+                                    qId=meta.get("qId"))
+                vp = await app.call("GetProperties",
+                                    handle=vo["qReturn"]["qHandle"])
+                defn = vp.get("qDefinition")
+            except (RuntimeError, KeyError):
+                defn = None
+        out.append({"name": name, "definition": defn})
+    return out
+
+
+async def _fields_of_expr(app, expr, cache: dict) -> set:
+    if not expr or not isinstance(expr, str):
+        return set()
+    if expr in cache:
+        return cache[expr]
+    try:
+        r = await app.call("GetFieldsFromExpression", handle=app._app_handle,
+                           qExpr=expr)
+        fs = {f for f in (r.get("qFieldNames") or [])
+              if f and not f.startswith("$")}
+    except RuntimeError:
+        fs = set()
+    cache[expr] = fs
+    return fs
+
+
+def _classify_app(script: str, base: dict, has_ui: bool) -> dict:
+    """Роль приложения: движковая классификация + UI-слой.
+    Если есть визуализационный слой, а _classify выдала model — понижаем."""
+    base = dict(base)
+    base["file_sources"] = sorted(
+        {m.group(0) for m in _FILE_SOURCE.finditer(script)})
+    base["has_ui"] = has_ui
+    if has_ui and base.get("kind") == "model":
+        base["kind"] = "presentation"
+        base["kind_note"] = ("в приложении есть визуализационный слой "
+                             "(листы с объектами или мастер-элементы) — "
+                             "движковая классификация 'model' понижена "
+                             "до 'presentation'")
+    return base
+
+
+def _diff(prev: dict | None, snap: dict) -> dict:
+    if not prev:
+        return None
+    out = {"script_changed": False, "added": [], "removed": [], "changed": [],
+           "summary": "без изменений"}
+    if prev.get("script", "") != snap.get("script", ""):
+        a = hashlib.md5(prev["script"].encode("utf-8")).hexdigest()
+        b = hashlib.md5(snap["script"].encode("utf-8")).hexdigest()
+        out["script_changed"] = (a != b)
+    CATEGORIES = (("sheets", "id", "title"),
+                  ("objects", "id", "title"),
+                  ("master_measures", "id", "title"),
+                  ("master_dimensions", "id", "title"),
+                  ("master_visualizations", "id", "title"),
+                  ("variables", "name", "definition"))
+    for cat, key, _ in CATEGORIES:
+        old = {x.get(key): x for x in (prev.get(cat) or []) if x.get(key)}
+        new = {x.get(key): x for x in (snap.get(cat) or []) if x.get(key)}
+        for k in sorted(set(new) - set(old)):
+            out["added"].append({"category": cat, key: k})
+        for k in sorted(set(old) - set(new)):
+            out["removed"].append({"category": cat, key: k})
+        for k in sorted(set(old) & set(new)):
+            if json.dumps(old[k], sort_keys=True, ensure_ascii=False) != \
+               json.dumps(new[k], sort_keys=True, ensure_ascii=False):
+                out["changed"].append({"category": cat, key: k})
+    if out["script_changed"] or out["added"] or out["removed"] or out["changed"]:
+        parts = []
+        if out["script_changed"]:
+            parts.append("изменился скрипт")
+        if out["added"]:
+            parts.append(f"добавлено: {len(out['added'])}")
+        if out["removed"]:
+            parts.append(f"удалено: {len(out['removed'])}")
+        if out["changed"]:
+            parts.append(f"изменено: {len(out['changed'])}")
+        out["summary"] = "; ".join(parts)
+    return out
+
+
+@mcp.tool()
+async def qlik_extract_app() -> dict:
+    """Снимок метаданных активного приложения: скрипт (роль, коннекты, QVD-потоки,
+    файловые источники), листы с объектами (типы, заголовки, выражения),
+    мастер-меры/измерения/визуализации, переменные, поля-сироты,
+    неиспользуемые поля. Сохраняет snapshots/<app>/<штамп>.json + latest.json
+    и сравнивает с предыдущим снимком (добавлено/удалено/изменено)."""
+    app = await get_app()
+    t0 = time.perf_counter()
+
+    try:
+        script = (await app.call("GetScript", handle=app._app_handle))["qScript"]
+    except RuntimeError as e:
+        script = ""
+
+    try:
+        known = await model_fields(app)
+    except Exception as e:
+        return {"error": f"не удалось прочитать модель: {e}",
+                "tool_call_seconds": round(time.perf_counter() - t0, 3)}
+
+    # --- листы ---
+    sheets = []
+    so = {"qInfo": {"qId": "", "qType": "sheets"},
+          "qAppObjectListDef": {"qType": "sheet",
+              "qData": {"title": "/qMeta/title"},
+              "qInitialDataFetch": [{"qTop": 0, "qLeft": 0,
+                                     "qHeight": 200, "qWidth": 1}]}}
+    try:
+        root, _ = await _create_list(app, "sheets", so)
+        for it in (root.get("qAppObjectList") or {}).get("qItems") or []:
+            sid = (it.get("qInfo") or {}).get("qId") or ""
+            title = (it.get("qMeta") or {}).get("title") \
+                    or (it.get("qData") or {}).get("title") or ""
+            sheets.append({"id": sid, "title": title,
+                           "objects": await _sheet_children(app, sid)})
+    except RuntimeError as e:
+        sheets.append({"id": "", "title": f"<ошибка списка листов: {e}>",
+                       "objects": []})
+
+    # --- объекты листов (v2: через GetChildInfos -> GetObject -> GetProperties) ---
+    objects, expr_cache = [], {}
+    for sh in sheets:
+        for child in sh["objects"]:
+            try:
+                props = await _object_props(app, child["id"])
+                o = _parse_object(child["id"], props, sh["title"])
+                o["child_type"] = child.get("type")
+                objects.append(o)
+            except RuntimeError as e:
+                objects.append({"id": child["id"], "sheet": sh["title"],
+                                "error": f"GetProperties: {e}"})
+
+    master_measures = await _master_measures(app)
+    master_dims = await _master_dimensions(app)
+    master_viz = await _master_visualizations(app)
+    variables = await _variables(app)
+
+    # --- поля: использованные, сироты, неиспользуемые ---
+    used, orphan = set(), set()
+    for o in objects:
+        for e in o.get("measures", []) + o.get("dimensions", []):
+            fs = await _fields_of_expr(app, e, expr_cache)
+            used |= fs
+            orphan |= fs - known
+    for d in master_dims:
+        for fld in (d.get("field_defs") or []):
+            if fld:
+                used.add(fld)
+    for mm in master_measures:
+        if mm.get("definition"):
+            fs = await _fields_of_expr(app, mm["definition"], expr_cache)
+            used |= fs
+            orphan |= fs - known
+    unused = sorted(known - used)
+
+    base = _classify(script)
+    has_ui = bool(objects) or bool(master_measures) or bool(master_viz)
+    classify = _classify_app(script, base, has_ui)
+
+    snap = {
+        "version": SNAPSHOT_VERSION,
+        "app": _app_ref(),
+        "created": datetime.now().isoformat(timespec="seconds"),
+        "script": script,
+        "sheets": sheets,
+        "objects": objects,
+        "master_measures": master_measures,
+        "master_dimensions": master_dims,
+        "master_visualizations": master_viz,
+        "variables": variables,
+        "used_fields": sorted(used),
+        "orphan_fields": sorted(orphan),
+        "unused_fields": unused,
+        "classify": {k: v for k, v in classify.items() if k != "kind_note"},
+        "kind_note": classify.get("kind_note", ""),
+    }
+
+    # --- сохранение + дифф ---
+    folder = SNAPSHOTS_DIR / _safe_name(_app_ref())
+    folder.mkdir(parents=True, exist_ok=True)
+    prev = None
+    latest = folder / "latest.json"
+    if latest.exists():
+        try:
+            prev = json.loads(latest.read_text(encoding="utf-8"))
+        except Exception:
+            prev = None
+    snap_file = _uniq_path(folder / (datetime.now().strftime("%Y%m%d_%H%M%S")
+                                     + ".json"))
+    snap_file.write_text(json.dumps(snap, ensure_ascii=False, indent=1),
+                         encoding="utf-8")
+    latest.write_text(json.dumps(snap, ensure_ascii=False, indent=1),
+                      encoding="utf-8")
+
+    return {
+        "snapshot_file": str(snap_file),
+        "counts": {
+            "sheets": len(sheets),
+            "sheets_with_objects": sum(1 for s in sheets if s["objects"]),
+            "objects": len(objects),
+            "master_measures": len(master_measures),
+            "master_dimensions": len(master_dims),
+            "master_visualizations": len(master_viz),
+            "variables": len(variables),
+        },
+        "classify": {k: v for k, v in classify.items() if k != "has_ui"},
+        "has_ui": has_ui,
+        "orphan_fields": snap["orphan_fields"],
+        "unused_fields_count": len(unused),
+        "diff_with_previous": _diff(prev, snap),
+        "tool_call_seconds": round(time.perf_counter() - t0, 3),
+    }
+
+
+@mcp.tool()
+async def qlik_render_doc() -> dict:
+    """Рендер последнего снимка (latest.json) в Markdown:
+    docs/<app>.md — роль приложения, QVD-потоки, листы с выражениями,
+    мастер-элементы, переменные, предупреждения (сироты, неиспользуемые поля).
+    Готовая вики-страница для публикации."""
+    folder = SNAPSHOTS_DIR / _safe_name(_app_ref())
+    latest = folder / "latest.json"
+    if not latest.exists():
+        return {"error": "снимка нет — сначала вызови qlik_extract_app"}
+    snap = json.loads(latest.read_text(encoding="utf-8"))
+
+    c = snap["classify"]
+    L = [f"# Qlik дашборд: `{snap['app']}`", "",
+         f"Снимок: {snap['created']} | элементов: sheets={len(snap['sheets'])}, "
+         f"objects={len(snap['objects'])}, "
+         f"master_measures={len(snap['master_measures'])}, "
+         f"master_dimensions={len(snap['master_dimensions'])}, "
+         f"master_visualizations={len(snap['master_visualizations'])}, "
+         f"variables={len(snap['variables'])}", "", "## Скрипт и роль", "",
+         f"- Роль приложения: **{c.get('kind', '?')}**"]
+    if snap.get("kind_note"):
+        L.append(f"  - {snap['kind_note']}")
+    L += [
+        f"- Коннекты: {', '.join(c.get('connects') or []) or '—'}",
+        f"- Пишет QVD: {', '.join(c.get('writes_qvd') or []) or '—'}",
+        f"- Читает QVD: {', '.join(c.get('reads_qvd') or []) or '—'}",
+        f"- BINARY-ссылки: {', '.join(c.get('binary_refs') or []) or '—'}",
+        f"- Файловые источники: {', '.join(c.get('file_sources') or []) or '—'}",
+        f"- RESIDENT-загрузки: {c.get('resident_loads', 0)}", "",
+    ]
+
+    L.append("## Листы")
+    for sh in snap["sheets"]:
+        L.append(f"\n### {sh['title'] or sh['id']}")
+        if not sh["objects"]:
+            L.append("(объектов нет)")
+            continue
+        for o in snap["objects"]:
+            if o.get("sheet") != (sh["title"] or sh["id"]) and o.get("id") \
+               not in {x["id"] for x in sh["objects"]}:
+                continue
+            L.append(f"- **{o.get('title') or o['id']}** "
+                     f"({o.get('type', o.get('child_type', '?'))})")
+            if o.get("error"):
+                L.append(f"  - ошибка свойств: {o['error']}")
+                continue
+            for d in o.get("dimensions", []):
+                L.append(f"  - измерение: `{d}`")
+            for m in o.get("measures", []):
+                L.append(f"  - мера: `{m}`")
+            for r in o.get("master_refs", []):
+                L.append(f"  - мастер-элемент ({r['kind']}): `{r['id']}`")
+    L.append("")
+
+    L.append("## Мастер-меры")
+    if snap["master_measures"]:
+        for m in snap["master_measures"]:
+            L.append(f"- **{m['title'] or m['id']}**: `{m.get('definition') or '—'}`")
+    else:
+        L.append("(нет)")
+
+    L.append("\n## Мастер-измерения")
+    if snap["master_dimensions"]:
+        for d in snap["master_dimensions"]:
+            L.append(f"- **{d['title'] or d['id']}**: "
+                     f"{', '.join(map(str, d.get('field_defs') or [])) or '—'}")
+    else:
+        L.append("(нет)")
+
+    L.append("\n## Мастер-визуализации")
+    if snap["master_visualizations"]:
+        for v in snap["master_visualizations"]:
+            L.append(f"- **{v['title'] or v['id']}** ({v.get('type', '?')})")
+    else:
+        L.append("(нет)")
+
+    L.append("\n## Переменные")
+    if snap["variables"]:
+        for v in snap["variables"]:
+            L.append(f"- **{v['name']}** = `{v.get('definition') or '—'}`")
+    else:
+        L.append("(нет)")
+
+    warns = []
+    if snap.get("orphan_fields"):
+        warns.append("Поля-сироты (в выражениях объектов нет в модели): "
+                     + ", ".join(snap["orphan_fields"]))
+    if snap.get("unused_fields"):
+        warns.append(f"Неиспользуемых полей модели: {len(snap['unused_fields'])}"
+                     + (": " + ", ".join(snap["unused_fields"])
+                        if len(snap["unused_fields"]) <= 15 else ""))
+    if warns:
+        L.append("\n## Предупреждения")
+        for w in warns:
+            L.append(f"- {w}")
+
+    DOCS_DIR.mkdir(exist_ok=True)
+    doc = DOCS_DIR / (_safe_name(_app_ref()) + ".md")
+    text = "\n".join(L) + "\n"
+    doc.write_text(text, encoding="utf-8")
+    return {"doc_file": str(doc), "size_chars": len(text),
+            "preview": text[:1200],
+            "tool_call_seconds": round(0, 3)}
+
+
+# ══════════════════════════════════════════════════════════════════════════
+# БЛОК 13. Запуск
 # ══════════════════════════════════════════════════════════════════════════
 
 if __name__ == "__main__":
